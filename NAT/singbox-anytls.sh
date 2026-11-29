@@ -8,7 +8,7 @@ umask 077
 # ============================================================
 # singbox-anytls.sh — 纯 AnyTLS 一键部署脚本
 # 协议: AnyTLS (TLS 自签证书)
-# 核心: sing-box (始终最新稳定版)
+# 核心: sing-box (最新稳定版)
 # 用法: 交互菜单 或 ./singbox-anytls.sh -auto [port] [sni] [password]
 # ============================================================
 
@@ -780,7 +780,7 @@ _manage_service() {
         *) _error "不支持的服务管理系统" ;;
     esac
 
-    # 启动与重启的延迟健康状态校验（杜绝假成功）
+    # 启动与重启的延迟健康状态校验
     if [[ "$action" == "start" || "$action" == "restart" ]]; then
         sleep 1
         local service_alive=false
@@ -796,7 +796,7 @@ _manage_service() {
                 ;;
         esac
         if [ "$service_alive" != "true" ]; then
-            _error "sing-box 服务启动失败（进程秒退或被内核杀死 Killed）！"
+            _error "sing-box 服务启动失败（进程未保持运行）。"
             if [ -s "$LOG_FILE" ]; then
                 _error "--- 日志末尾 20 行 ---"
                 tail -n 20 "$LOG_FILE" >&2
@@ -917,10 +917,10 @@ _create_anytls_node() {
         return 1
     fi
 
-    # 二次验证：端口是否真正处于监听状态（坚决杜绝假成功）
+    # 二次验证：端口是否处于监听状态
     sleep 1
     if ! _check_port_occupied "$port" "tcp"; then
-        _error "服务虽已尝试启动，但端口 ${port} 未处于监听状态（进程可能崩溃或被杀），正在回滚..."
+        _error "服务启动后端口 ${port} 未处于监听状态，正在回滚..."
         if [ -s "$LOG_FILE" ]; then
             _error "--- 日志末尾 20 行 ---"
             tail -n 20 "$LOG_FILE" >&2
@@ -989,7 +989,7 @@ _create_ss2022_node() {
 
     sleep 1
     if ! _check_port_occupied "$port" "tcp"; then
-        _error "服务虽已尝试启动，但端口 ${port} 未处于监听状态（进程可能崩溃或被杀），正在回滚..."
+        _error "服务启动后端口 ${port} 未处于监听状态，正在回滚..."
         if [ -s "$LOG_FILE" ]; then
             _error "--- 日志末尾 20 行 ---"
             tail -n 20 "$LOG_FILE" >&2
@@ -1053,7 +1053,7 @@ _add_anytls() {
     done
 
     # 输入 SNI
-    read -p "请输入伪装域名/SNI (默认: ${DEFAULT_SNI}): " sni
+    read -p "请输入 SNI (默认: ${DEFAULT_SNI}): " sni
     sni=${sni:-"$DEFAULT_SNI"}
 
     # 输入密码
@@ -1143,7 +1143,7 @@ _view_nodes() {
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
             r_server=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
             r_port=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
-            relay_info="${GREEN}落地中转 -> [${r_name}] (${r_server}:${r_port})${NC}"
+            relay_info="${GREEN}中转 -> [${r_name}] (${r_server}:${r_port})${NC}"
         else
             relay_info="${CYAN}默认直连 (direct)${NC}"
         fi
@@ -1632,7 +1632,7 @@ _update_core() {
 }
 
 # ============================================================
-# 1对1 落地中转管理 (Shadowsocks 出站)
+# 1对1 中转管理 (Shadowsocks 出站)
 # ============================================================
 
 # 解析 Shadowsocks 链接 (支持 SIP002 等标准格式)
@@ -1648,7 +1648,7 @@ _parse_ss_link() {
         content="${content%%#*}"
     fi
 
-    local node_name="SS-落地"
+    local node_name="SS-中转"
     if [ -n "$fragment" ]; then
         node_name=$(_url_decode "$fragment")
     fi
@@ -1752,7 +1752,7 @@ _ensure_route_block() {
 }
 
 _bind_node_relay() {
-    _info "--- 绑定/更换 AnyTLS 节点的落地中转 ---"
+    _info "--- 绑定/更换 AnyTLS 节点中转 ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "当前机器暂无 AnyTLS 节点，请先通过菜单 [1] 创建节点。"
@@ -1765,7 +1765,7 @@ _bind_node_relay() {
     local idx=0
 
     echo ""
-    echo "请选择要绑定落地的 AnyTLS 节点:"
+    echo "请选择要绑定中转的 AnyTLS 节点:"
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
@@ -1810,22 +1810,22 @@ _bind_node_relay() {
 
     echo ""
     echo -e "已选择 AnyTLS 节点: ${GREEN}${selected_name}${NC} (端口: ${selected_port})"
-    read -p "请粘贴落地的 Shadowsocks 分享链接 (ss://...): " input_ss_link
+    read -p "请粘贴目标 Shadowsocks 分享链接 (ss://...): " input_ss_link
 
     if ! _parse_ss_link "$input_ss_link"; then
         return 1
     fi
 
     echo ""
-    _info "已成功解析落地节点信息:"
+    _info "已成功解析目标节点信息:"
     echo "==========================================="
-    echo -e "  落地备注:   ${GREEN}${PARSED_SS_NAME}${NC}"
-    echo -e "  落地服务器: ${CYAN}${PARSED_SS_SERVER}${NC}"
-    echo -e "  落地端口:   ${CYAN}${PARSED_SS_PORT}${NC}"
-    echo -e "  加密方式:   ${CYAN}${PARSED_SS_METHOD}${NC}"
+    echo -e "  节点备注: ${GREEN}${PARSED_SS_NAME}${NC}"
+    echo -e "  目标地址: ${CYAN}${PARSED_SS_SERVER}${NC}"
+    echo -e "  目标端口: ${CYAN}${PARSED_SS_PORT}${NC}"
+    echo -e "  加密方式: ${CYAN}${PARSED_SS_METHOD}${NC}"
     echo "==========================================="
     echo ""
-    read -p "确认将 [${selected_name}] 1对1 绑定到该落地节点? (Y/n): " confirm_bind
+    read -p "确认将 [${selected_name}] 1对1 绑定到该中转目标? (Y/n): " confirm_bind
     if [[ "$confirm_bind" == "n" || "$confirm_bind" == "N" ]]; then
         _info "已取消。"
         return 0
@@ -1906,8 +1906,8 @@ _bind_node_relay() {
         return 1
     fi
 
-    _success "AnyTLS 节点 [${selected_name}] 已成功绑定落地 [${PARSED_SS_NAME}]！"
-    _info "客户端连接方式不变（直接连本机的 ${selected_name} 节点），流量将自动由本机转发至境外落地 Shadowsocks。"
+    _success "AnyTLS 节点 [${selected_name}] 已成功绑定中转 [${PARSED_SS_NAME}]！"
+    _info "客户端连接方式不变（连接本机的 ${selected_name} 节点），流量将由本机转发至目标 Shadowsocks 节点。"
 }
 
 _view_relay_status() {
@@ -1936,8 +1936,8 @@ _view_relay_status() {
             r_server=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
             r_port=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
             r_method=$(printf '%s' "$entry" | jq -r '.value.relay.method // ""')
-            echo -e "      模式: ${GREEN}1对1 落地中转 (Shadowsocks)${NC}"
-            echo -e "      落地: ${CYAN}${r_name}${NC} (${r_server}:${r_port}) [${r_method}]"
+            echo -e "      模式: ${GREEN}1对1 中转 (Shadowsocks)${NC}"
+            echo -e "      目标: ${CYAN}${r_name}${NC} (${r_server}:${r_port}) [${r_method}]"
         else
             echo -e "      模式: ${CYAN}默认直连出站 (direct)${NC}"
         fi
@@ -1946,7 +1946,7 @@ _view_relay_status() {
 }
 
 _unbind_node_relay() {
-    _info "--- 解除 AnyTLS 节点落地中转 (恢复直连) ---"
+    _info "--- 解除 AnyTLS 节点中转 (恢复直连) ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
@@ -2023,9 +2023,9 @@ _relay_menu() {
         echo -e "${CYAN}============================================${NC}"
         echo -e "${CYAN}       AnyTLS 简易中转${NC}"
         echo -e "${CYAN}============================================${NC}"
-        echo "  1) 绑定/更换落地中转"
+        echo "  1) 绑定/更换中转"
         echo "  2) 查看中转状态"
-        echo "  3) 解除落地中转"
+        echo "  3) 解除中转"
         echo "  0) 返回主菜单"
         echo ""
         read -p "请选择 [0-3]: " r_choice
@@ -2313,7 +2313,7 @@ _show_help() {
   fix                       校验并修复 config.json、metadata.json、证书与服务
   update                    更新 sing-box 核心
   -auto [port] [sni] [pw]   一键自动部署 AnyTLS 节点
-  -ss2022 [port] [pw] [名]  一键自动部署 SS2022 落地节点
+  -ss2022 [port] [pw] [名]  一键自动部署 SS2022 节点
   help | -h | --help        显示此帮助信息
 HELP_EOF
 }
@@ -2390,7 +2390,7 @@ case "${1:-}" in
             if [ $test_rc -ne 0 ]; then
                 _error "sing-box 核心文件存在 (${SINGBOX_BIN}) 但无法正常执行！(退出码: ${test_rc})"
                 if [ $test_rc -eq 137 ] || [[ "$test_out" =~ "Killed" ]]; then
-                    _error "原因：进程被操作系统内核直接杀死 (Killed)！机器可用内存不足或超出容器限制。"
+                    _error "进程收到 SIGKILL 信号 (Killed)，可能是可用内存不足或超出容器限制所致。"
                 else
                     _error "错误信息: ${test_out}"
                 fi
