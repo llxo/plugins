@@ -402,10 +402,10 @@ _cert_der_sha256_hex() {
     fi
 }
 
-# 统一输出 3 行格式:
-# 第1行: &insecure=1 链接
-# 第2行: sing-box SPKI SHA-256 Base64 (直接输出)
-# 第3行: Honk pinSHA256 链接
+# 统一输出 3 项交付格式（标签与值分行，方便直接整行复制）:
+# 1. 通用 / sing-box 链接 (&insecure=1)
+# 2. sing-box 证书指纹 (SPKI SHA-256 Base64)
+# 3. Honk 链接 (pinSHA256)
 _print_node_share_lines() {
     local password="$1" link_ip="$2" port="$3" server_name="$4" name="$5" cert_path="$6" indent="${7:-}"
     local encoded_name encoded_pw encoded_sni
@@ -417,13 +417,20 @@ _print_node_share_lines() {
     spki_b64=$(_cert_spki_sha256_b64 "$cert_path")
     honk_hex=$(_cert_der_sha256_hex "$cert_path")
 
+    echo -e "${indent}${GREEN}1. sing-box / 通用链接 (跳过证书验证):${NC}"
     echo -e "${indent}${YELLOW}${link_insecure}${NC}"
-    echo -e "${indent}${CYAN}${spki_b64:-获取失败}${NC}"
+    echo -e "${indent}${GREEN}2. sing-box 证书指纹 (SPKI SHA-256):${NC}"
+    if [ -n "$spki_b64" ]; then
+        echo -e "${indent}${CYAN}${spki_b64}${NC}"
+    else
+        echo -e "${indent}${RED}获取失败（缺少证书）${NC}"
+    fi
+    echo -e "${indent}${GREEN}3. Honk 链接 (pinSHA256 证书固定):${NC}"
     if [ -n "$honk_hex" ]; then
         local link_honk="anytls://${encoded_pw}@${link_ip}:${port}?sni=${encoded_sni}&pinSHA256=${honk_hex}#${encoded_name}"
         echo -e "${indent}${YELLOW}${link_honk}${NC}"
     else
-        echo -e "${indent}${YELLOW}Honk 链接生成失败（缺少证书）${NC}"
+        echo -e "${indent}${RED}生成失败（缺少证书）${NC}"
     fi
 }
 
