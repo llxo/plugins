@@ -31,28 +31,28 @@ wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/vless
 ```
 
 ### 3. singbox-anytls.sh
-- **功能说明**：sing-box AnyTLS 一键部署与管理脚本（兼容 systemd / OpenRC / direct，支持自签证书指纹、SS2022 节点与 1 对 1 中转，安装后自动创建 `sb` 快捷命令）。
+- **功能说明**：sing-box AnyTLS 部署与管理脚本（兼容 systemd / OpenRC / direct，支持自签证书指纹、SS2022 节点与 1 对 1 中转，安装后可直接通过 `sb` 命令管理）。
 - **常用子命令**：
   - `sb`：进入交互式管理菜单
   - `sb info` / `sb url [筛选]`：查看节点信息与分享链接（支持按序号、端口或名称筛选）
   - `sb status` / `start` / `stop` / `restart`：服务状态与启停控制
   - `sb log [-f] [行数]`：查看运行日志（`-f` 实时跟踪）
   - `sb fix`：校验并修复 `config.json`、`metadata.json`、缺失证书及服务配置
-  - `sb update` / `sb help`：更新核心 / 查看帮助
-  - `./singbox-anytls.sh -auto [port] [sni] [password]`：一键部署 AnyTLS 节点
-  - `./singbox-anytls.sh -ss2022 [port] [password] [name]`：一键部署 SS2022 节点
+  - `sb update` / `sb self-update` / `sb help`：更新 sing-box 核心 / 更新管理脚本 / 查看帮助
+  - `sb -auto [port] [sni] [password]`：一键部署 AnyTLS 节点
+  - `sb -ss2022 [port] [password] [name]`：一键部署 SS2022 节点
 - **运行命令**：
   - 交互式菜单：
     ```bash
-    wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh && chmod +x singbox-anytls.sh && ./singbox-anytls.sh
+    wget -q https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh -O /usr/local/bin/sb && chmod +x /usr/local/bin/sb && sb
     ```
   - 一键自动部署 AnyTLS 节点（可选参数：`[port] [sni] [password]`）：
     ```bash
-    wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh && chmod +x singbox-anytls.sh && ./singbox-anytls.sh -auto
+    wget -q https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh -O /usr/local/bin/sb && chmod +x /usr/local/bin/sb && sb -auto
     ```
   - 一键自动部署 SS2022 节点（可选参数：`[port] [password] [name]`）：
     ```bash
-    wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh && chmod +x singbox-anytls.sh && ./singbox-anytls.sh -ss2022
+    wget -q https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh -O /usr/local/bin/sb && chmod +x /usr/local/bin/sb && sb -ss2022
     ```
 
 

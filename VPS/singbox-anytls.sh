@@ -21,6 +21,8 @@ SCRIPT_DIR="$(dirname "$SELF_SCRIPT_PATH")"
 # --- 路径定义 ---
 export SINGBOX_DIR="/usr/local/etc/sing-box"
 export SINGBOX_BIN="/usr/local/bin/sing-box"
+export SB_BIN="/usr/local/bin/sb"
+export SCRIPT_UPDATE_URL="https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/singbox-anytls.sh"
 export CONFIG_FILE="${SINGBOX_DIR}/config.json"
 export METADATA_FILE="${SINGBOX_DIR}/metadata.json"
 export LOG_FILE="/var/log/sing-box.log"
@@ -1638,6 +1640,81 @@ _update_core() {
     _success "sing-box 核心已更新完成"
 }
 
+_self_update() {
+    _info "--- 更新管理脚本 ---"
+    _info "当前脚本版本: v${SCRIPT_VERSION}"
+
+    local target="$SB_BIN"
+    local target_dir
+    target_dir=$(dirname "$target")
+    if [ ! -w "$target_dir" ]; then
+        _error "目录不可写: $target_dir"
+        return 1
+    fi
+
+    local staged_file=""
+    staged_file=$(mktemp "${target_dir}/.sb.update.XXXXXX") || {
+        _error "无法创建临时文件。"
+        return 1
+    }
+
+    _info "正在下载最新脚本..."
+    local dl_ok=false
+    if command -v curl &>/dev/null; then
+        if curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 "$SCRIPT_UPDATE_URL" -o "$staged_file" 2>/dev/null; then
+            dl_ok=true
+        fi
+    elif command -v wget &>/dev/null; then
+        if wget -q --https-only --timeout=20 -O "$staged_file" "$SCRIPT_UPDATE_URL" 2>/dev/null; then
+            dl_ok=true
+        fi
+    else
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "缺少 curl 或 wget，无法下载更新。"
+        return 1
+    fi
+
+    if [ "$dl_ok" != "true" ] || [ ! -s "$staged_file" ]; then
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "脚本下载失败或内容为空。"
+        return 1
+    fi
+
+    local first_line remote_ver
+    first_line=$(head -n 1 "$staged_file" 2>/dev/null | tr -d '\r')
+    if [[ ! "$first_line" =~ ^#!.*bash ]]; then
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "下载内容不是有效的 Bash 脚本，已取消更新。"
+        return 1
+    fi
+
+    if ! grep -q '^_self_update()' "$staged_file" 2>/dev/null; then
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "下载内容校验失败，已取消更新。"
+        return 1
+    fi
+
+    if ! bash -n "$staged_file" >/dev/null 2>&1; then
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "下载脚本语法校验未通过，已取消更新。"
+        return 1
+    fi
+
+    remote_ver=$(sed -n 's/^export SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$staged_file" | head -n 1)
+    if ! chmod 755 "$staged_file" 2>/dev/null || ! mv -f "$staged_file" "$target" 2>/dev/null; then
+        rm -f "$staged_file" 2>/dev/null || true
+        _error "写入 ${target} 失败。"
+        return 1
+    fi
+
+    _success "脚本已更新至 ${target}${remote_ver:+ (v${remote_ver})}。"
+    if [ "$SELF_SCRIPT_PATH" != "$target" ]; then
+        _info "当前正从 ${SELF_SCRIPT_PATH} 运行，后续可直接使用 sb 命令。"
+    else
+        _info "请重新运行 sb 以生效。"
+    fi
+}
+
 # ============================================================
 # 1对1 中转管理 (Shadowsocks 出站)
 # ============================================================
@@ -2270,6 +2347,7 @@ _show_menu() {
     echo -e "    ${GREEN}[6]${NC} 更新核心"
     echo -e "    ${GREEN}[7]${NC} 简易中转"
     echo -e "    ${RED}[8]${NC} 完全卸载"
+    echo -e "    ${GREEN}[9]${NC} 更新脚本"
     echo -e "    ${GREEN}[0]${NC} 退出"
     echo ""
 }
@@ -2277,7 +2355,7 @@ _show_menu() {
 _main_loop() {
     while true; do
         _show_menu
-        read -p "请选择 [0-8]: " choice
+        read -p "请选择 [0-9]: " choice
         echo ""
         case "$choice" in
             1)
@@ -2293,6 +2371,7 @@ _main_loop() {
             6) _update_core ;;
             7) _relay_menu ;;
             8) _uninstall; exit 0 ;;
+            9) _self_update ;;
             0) _info "退出。"; exit 0 ;;
             *) _error "无效选项" ;;
         esac
@@ -2302,8 +2381,22 @@ _main_loop() {
 }
 
 _setup_sb_alias() {
-    if [ -w "/usr/local/bin" ] && [ -f "$SELF_SCRIPT_PATH" ]; then
-        ln -sf "$SELF_SCRIPT_PATH" /usr/local/bin/sb 2>/dev/null || true
+    local target="$SB_BIN"
+    local target_dir
+    target_dir=$(dirname "$target")
+    [ -w "$target_dir" ] || return 0
+    [ -f "$SELF_SCRIPT_PATH" ] || return 0
+
+    if [ "$SELF_SCRIPT_PATH" = "$target" ] && [ -f "$target" ] && [ ! -L "$target" ]; then
+        return 0
+    fi
+
+    local staged_sb
+    staged_sb=$(mktemp "${target_dir}/.sb.install.XXXXXX") || return 0
+    if cp "$SELF_SCRIPT_PATH" "$staged_sb" 2>/dev/null && chmod 755 "$staged_sb" 2>/dev/null; then
+        mv -f "$staged_sb" "$target" 2>/dev/null || rm -f "$staged_sb" 2>/dev/null
+    else
+        rm -f "$staged_sb" 2>/dev/null || true
     fi
 }
 
@@ -2319,6 +2412,7 @@ _show_help() {
   log | logs [-f] [行数]    查看运行日志 (-f 实时跟踪，默认最近 50 行)
   fix                       校验并修复 config.json、metadata.json、证书与服务
   update                    更新 sing-box 核心
+  self-update | upgrade     更新 sb 管理脚本
   -auto [port] [sni] [pw]   一键自动部署 AnyTLS 节点
   -ss2022 [port] [pw] [名]  一键自动部署 SS2022 节点
   help | -h | --help        显示此帮助信息
@@ -2378,6 +2472,10 @@ case "${1:-}" in
         ;;
     update)
         _update_core
+        exit $?
+        ;;
+    self-update|upgrade)
+        _self_update
         exit $?
         ;;
     *)
