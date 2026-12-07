@@ -1148,11 +1148,13 @@ _view_nodes() {
         local relay_enabled
         relay_enabled=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
         if [ "$relay_enabled" == "true" ]; then
-            local r_name r_server r_port
+            local r_name r_server r_port r_uot r_uot_tag=""
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
             r_server=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
             r_port=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
-            relay_info="${GREEN}中转 -> [${r_name}] (${r_server}:${r_port})${NC}"
+            r_uot=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
+            [ "$r_uot" == "true" ] && r_uot_tag=" ${YELLOW}[UoT]${NC}"
+            relay_info="${GREEN}中转 -> [${r_name}] (${r_server}:${r_port})${NC}${r_uot_tag}"
         else
             relay_info="${CYAN}默认直连 (direct)${NC}"
         fi
@@ -1901,12 +1903,24 @@ _bind_node_relay() {
     fi
 
     echo ""
+    local enable_uot="false"
+    read -p "是否启用 UDP over TCP (UoT)？(仅对端支持时开启) [y/N]: " enable_uot_input
+    if [[ "$enable_uot_input" == "y" || "$enable_uot_input" == "Y" ]]; then
+        enable_uot="true"
+    fi
+
+    echo ""
     _info "已成功解析目标节点信息:"
     echo "==========================================="
     echo -e "  节点备注: ${GREEN}${PARSED_SS_NAME}${NC}"
     echo -e "  目标地址: ${CYAN}${PARSED_SS_SERVER}${NC}"
     echo -e "  目标端口: ${CYAN}${PARSED_SS_PORT}${NC}"
     echo -e "  加密方式: ${CYAN}${PARSED_SS_METHOD}${NC}"
+    if [ "$enable_uot" == "true" ]; then
+        echo -e "  UoT 转发: ${GREEN}开启${NC}"
+    else
+        echo -e "  UoT 转发: ${CYAN}关闭 (默认)${NC}"
+    fi
     echo "==========================================="
     echo ""
     read -p "确认将 [${selected_name}] 1对1 绑定到该中转目标? (Y/n): " confirm_bind
@@ -1924,6 +1938,7 @@ _bind_node_relay() {
         --arg port "$PARSED_SS_PORT" \
         --arg method "$PARSED_SS_METHOD" \
         --arg password "$PARSED_SS_PASSWORD" \
+        --arg uot "$enable_uot" \
         '{
             "type": "shadowsocks",
             "tag": $tag,
@@ -1931,7 +1946,7 @@ _bind_node_relay() {
             "server_port": ($port | tonumber),
             "method": $method,
             "password": $password
-        }')
+        } + (if $uot == "true" then {"udp_over_tcp": true} else {} end)')
 
     local new_rule_json
     new_rule_json=$(jq -n \
@@ -1954,13 +1969,15 @@ _bind_node_relay() {
         --arg server "$PARSED_SS_SERVER" \
         --arg port "$PARSED_SS_PORT" \
         --arg method "$PARSED_SS_METHOD" \
+        --arg uot "$enable_uot" \
         '{
             "enabled": true,
             "type": "shadowsocks",
             "name": $name,
             "server": $server,
             "port": ($port | tonumber),
-            "method": $method
+            "method": $method,
+            "udp_over_tcp": ($uot == "true")
         }')
 
     _atomic_modify_json "$METADATA_FILE" '.[$tag].relay = $relay' \
@@ -2015,13 +2032,19 @@ _view_relay_status() {
 
         echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port})"
         if [ "$is_relayed" == "true" ]; then
-            local r_name r_server r_port r_method
+            local r_name r_server r_port r_method r_uot
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
             r_server=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
             r_port=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
             r_method=$(printf '%s' "$entry" | jq -r '.value.relay.method // ""')
+            r_uot=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
             echo -e "      模式: ${GREEN}1对1 中转 (Shadowsocks)${NC}"
             echo -e "      目标: ${CYAN}${r_name}${NC} (${r_server}:${r_port}) [${r_method}]"
+            if [ "$r_uot" == "true" ]; then
+                echo -e "      UoT : ${GREEN}开启 (UDP over TCP)${NC}"
+            else
+                echo -e "      UoT : ${CYAN}关闭 (默认)${NC}"
+            fi
         else
             echo -e "      模式: ${CYAN}默认直连出站 (direct)${NC}"
         fi
@@ -2101,6 +2124,108 @@ _unbind_node_relay() {
     _success "节点 [${target_name}] 已成功解除中转，恢复为默认直连出站。"
 }
 
+_toggle_relay_uot() {
+    _info "--- 切换中转 UDP over TCP (UoT) ---"
+
+    if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
+        _warn "暂无节点。"
+        return 0
+    fi
+
+    local -a relayed_tags=()
+    local -a relayed_names=()
+    local -a relayed_ports=()
+    local -a relayed_uots=()
+    local idx=0
+
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        local is_relayed
+        is_relayed=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
+        if [ "$is_relayed" == "true" ]; then
+            idx=$((idx + 1))
+            local tag name port r_name r_uot uot_label
+            tag=$(printf '%s' "$entry" | jq -r '.key')
+            name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
+            port="${tag#anytls-in-}"
+            r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
+            r_uot=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
+            if [ "$r_uot" == "true" ]; then
+                uot_label="${GREEN}[UoT: 开启]${NC}"
+            else
+                uot_label="${CYAN}[UoT: 关闭]${NC}"
+            fi
+            relayed_tags+=("$tag")
+            relayed_names+=("$name")
+            relayed_ports+=("$port")
+            relayed_uots+=("$r_uot")
+            echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port}) -> [${r_name}] ${uot_label}"
+        fi
+    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
+
+    if [ "$idx" -eq 0 ]; then
+        _info "当前没有任何节点绑定了中转。"
+        return 0
+    fi
+
+    echo "  [0] 返回"
+    read -p "请选择要切换 UoT 的节点 [0-${idx}]: " choice
+    if [ "$choice" == "0" ] || [ -z "$choice" ]; then
+        return 0
+    fi
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "$idx" ]; then
+        _error "无效选择"
+        return 1
+    fi
+
+    local target_tag="${relayed_tags[$((choice-1))]}"
+    local target_name="${relayed_names[$((choice-1))]}"
+    local target_port="${relayed_ports[$((choice-1))]}"
+    local current_uot="${relayed_uots[$((choice-1))]}"
+    local relay_out_tag="relay-out-${target_port}"
+
+    local next_uot="true"
+    local action_desc="开启"
+    if [ "$current_uot" == "true" ]; then
+        next_uot="false"
+        action_desc="关闭"
+    fi
+
+    read -p "确认${action_desc} [${target_name}] 中转的 UoT (UDP over TCP)? (Y/n): " confirm_toggle
+    if [[ "$confirm_toggle" == "n" || "$confirm_toggle" == "N" ]]; then
+        _info "已取消。"
+        return 0
+    fi
+
+    _atomic_modify_json "$CONFIG_FILE" '
+        .outbounds |= map(
+            if .tag == $out_tag then
+                if $uot == "true" then . + {"udp_over_tcp": true} else del(.udp_over_tcp) end
+            else . end
+        )
+    ' --arg out_tag "$relay_out_tag" --arg uot "$next_uot" || return 1
+
+    _atomic_modify_json "$METADATA_FILE" '.[$tag].relay.udp_over_tcp = ($uot == "true")' \
+        --arg tag "$target_tag" --arg uot "$next_uot" || return 1
+
+    if ! _manage_service restart; then
+        _error "切换 UoT 后服务启动失败，正在回滚..."
+        _atomic_modify_json "$CONFIG_FILE" '
+            .outbounds |= map(
+                if .tag == $out_tag then
+                    if $uot == "true" then . + {"udp_over_tcp": true} else del(.udp_over_tcp) end
+                else . end
+            )
+        ' --arg out_tag "$relay_out_tag" --arg uot "$current_uot"
+        _atomic_modify_json "$METADATA_FILE" '.[$tag].relay.udp_over_tcp = ($uot == "true")' \
+            --arg tag "$target_tag" --arg uot "$current_uot"
+        _manage_service restart >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    _success "节点 [${target_name}] 中转 UoT 已${action_desc}。"
+}
+
 _relay_menu() {
     while true; do
         echo ""
@@ -2110,14 +2235,16 @@ _relay_menu() {
         echo "  1) 绑定/更换中转"
         echo "  2) 查看中转状态"
         echo "  3) 解除中转"
+        echo "  4) 开启/关闭中转 UoT"
         echo "  0) 返回主菜单"
         echo ""
-        read -p "请选择 [0-3]: " r_choice
+        read -p "请选择 [0-4]: " r_choice
         echo ""
         case "$r_choice" in
             1) _bind_node_relay ;;
             2) _view_relay_status ;;
             3) _unbind_node_relay ;;
+            4) _toggle_relay_uot ;;
             0) return ;;
             *) _error "无效选择" ;;
         esac
