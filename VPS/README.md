@@ -31,7 +31,8 @@ wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/vless
 ```
 
 ### 3. singbox-anytls.sh
-- **功能说明**：sing-box AnyTLS 部署与管理脚本（兼容 systemd / OpenRC / direct，支持自签证书指纹、SS2022 节点与 1 对 1 中转，安装后可直接通过 `sb` 命令管理）。
+- **功能说明**：sing-box AnyTLS / SS2022 节点统一部署与管理脚本 v2.1（兼容 systemd / OpenRC / direct，支持自签证书指纹、节点简易中转与解除回滚、可选 IPv6，安装后可直接通过 `sb` 命令管理）。
+- **IPv6 支持**：命令行加 `-v6`（任意位置，也支持 `-v4`）强制对应 IP 版本获取公网地址，失败直接中止不回退，如 `sb -auto -v6`、`sb -ss2022 -v6`、`sb info -v6`；交互创建节点时回车用 IPv4、输入 `6` / `v6` 用 IPv6，也可直接输入自定义 IP 或域名。IPv6 节点会在 `metadata.json` 记录 `ip_version: 6`，查看节点时自动输出对应链接，老节点默认按 IPv4。
 - **常用子命令**：
   - `sb`：进入交互式管理菜单
   - `sb info` / `sb url [筛选]`：查看节点信息与分享链接（支持按序号、端口或名称筛选）
@@ -39,8 +40,8 @@ wget -N https://raw.githubusercontent.com/llxo/plugins/refs/heads/main/VPS/vless
   - `sb log [-f] [行数]`：查看运行日志（`-f` 实时跟踪）
   - `sb fix`：校验并修复 `config.json`、`metadata.json`、缺失证书及服务配置
   - `sb update` / `sb self-update` / `sb help`：更新 sing-box 核心 / 更新管理脚本 / 查看帮助
-  - `sb -auto [port] [sni] [password]`：一键部署 AnyTLS 节点
-  - `sb -ss2022 [port] [password] [name]`：一键部署 SS2022 节点
+  - `sb -auto [-v6] [port] [sni] [password]`：一键部署 AnyTLS 节点
+  - `sb -ss2022 [-v6] [port] [password] [name]`：一键部署 SS2022 节点
 - **运行命令**：
   - 交互式菜单：
     ```bash
