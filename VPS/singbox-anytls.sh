@@ -12,7 +12,7 @@ umask 077
 # 用法: 交互菜单 或 ./singbox-anytls.sh -auto [-v6] [port] [sni] [password] / -ss2022 [-v6] [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="2.2"
+export SCRIPT_VERSION="2.3"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -253,7 +253,7 @@ _check_port_in_config() {
 # 综合端口冲突检测
 _check_port_conflict() {
     local port="$1" silent="${2:-false}" check_udp="${3:-false}"
-    if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    if [[ ! "$port" =~ ^[1-9][0-9]*$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
         [ "$silent" != "true" ] && _error "端口 ${port} 无效，应为 1-65535。"
         return 0
     fi
@@ -330,6 +330,28 @@ _validate_ss_key() {
     fi
     if [[ ! "$len" =~ ^[0-9]+$ ]] || [ "$len" -ne 32 ]; then
         _error "密钥长度无效：需要 32 字节（当前解码长度: ${len:-0}）。"
+        return 1
+    fi
+}
+
+# 校验 SNI：合法域名，禁止空格、中文、协议头(https://)、路径(/)、端口(:)、纯IP
+_validate_sni() {
+    local sni="$1"
+    local LC_ALL=C
+    if [ "${#sni}" -gt 253 ] \
+        || [[ ! "$sni" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+        || [[ ! "$sni" =~ [A-Za-z] ]]; then
+        _error "SNI 无效：请输入合法域名（如 www.amd.com，不要带 https://、路径、端口或空格）。"
+        return 1
+    fi
+}
+
+# 校验 AnyTLS 密码：6-128 位可见 ASCII（允许 UUID 和常见符号，禁止空格、中文、控制字符）
+_validate_anytls_password() {
+    local pw="$1"
+    local LC_ALL=C
+    if [ "${#pw}" -lt 6 ] || [ "${#pw}" -gt 128 ] || [[ ! "$pw" =~ ^[[:graph:]]+$ ]]; then
+        _error "密码无效：需为 6-128 位可见 ASCII 字符，不能包含空格、中文或控制字符。"
         return 1
     fi
 }
@@ -1013,6 +1035,9 @@ _create_anytls_node() {
     local name="$5"
     local ip_version="${6:-}"
 
+    _validate_sni "$server_name" || return 1
+    _validate_anytls_password "$password" || return 1
+
     local tag="anytls-in-${port}"
 
     # 自动生成自签名证书
@@ -1251,11 +1276,21 @@ _add_anytls() {
     _prompt_node_ip
     _prompt_node_port "false"
     local node_ip="$NODE_INPUT_IP" port="$NODE_INPUT_PORT"
-    read -p "请输入 SNI (默认: ${DEFAULT_SNI}): " sni
-    sni=${sni:-"$DEFAULT_SNI"}
-    read -p "请输入密码/UUID (回车随机生成): " input_pw
-    local password="$input_pw"
-    [ -z "$password" ] && { password=$(_generate_uuid) || return 1; }
+    local sni=""
+    while true; do
+        read -r -p "请输入 SNI (默认: ${DEFAULT_SNI}): " sni
+        sni=${sni:-"$DEFAULT_SNI"}
+        _validate_sni "$sni" && break
+    done
+    local password="" input_pw=""
+    while true; do
+        read -r -p "请输入密码/UUID (回车随机生成): " input_pw
+        if [ -z "$input_pw" ]; then
+            password=$(_generate_uuid) || return 1
+            break
+        fi
+        _validate_anytls_password "$input_pw" && { password="$input_pw"; break; }
+    done
     read -p "请输入节点名称 (默认: AnyTLS-${port}): " custom_name
     _create_anytls_node "$node_ip" "$port" "$sni" "$password" "${custom_name:-AnyTLS-${port}}" "$NODE_INPUT_IP_VERSION"
 }
@@ -1609,8 +1644,11 @@ _modify_node() {
                     _validate_ss_key "$new_pw" && break
                 done
             else
-                read -p "请输入新密码 (回车随机生成): " new_pw
-                [ -z "$new_pw" ] && { new_pw=$(_generate_uuid) || return 1; }
+                while true; do
+                    read -r -p "请输入新密码 (回车随机生成): " new_pw
+                    if [ -z "$new_pw" ]; then new_pw=$(_generate_uuid) || return 1; break; fi
+                    _validate_anytls_password "$new_pw" && break
+                done
             fi
             cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
             meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
@@ -1637,8 +1675,11 @@ _modify_node() {
         sni)
             local old_sn cert_path="${SINGBOX_DIR}/${target_tag}.pem" key_path="${SINGBOX_DIR}/${target_tag}.key" cb="" kb=""
             old_sn=$(jq -r --arg tag "$target_tag" '.[$tag].server_name // "unknown"' "$METADATA_FILE")
-            read -p "请输入新 SNI (当前: ${old_sn}): " new_sn
-            [ -z "$new_sn" ] && { _warn "已取消"; return; }
+            while true; do
+                read -r -p "请输入新 SNI (当前: ${old_sn}): " new_sn
+                [ -z "$new_sn" ] && { _warn "已取消"; return; }
+                _validate_sni "$new_sn" && break
+            done
             meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || return 1
             cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$meta_bak"; return 1; }
             [ -f "$cert_path" ] && cb=$(mktemp "${cert_path}.bak.XXXXXX") && cp -p "$cert_path" "$cb"
