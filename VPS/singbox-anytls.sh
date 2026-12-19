@@ -9,10 +9,10 @@ umask 077
 # singbox-anytls.sh — AnyTLS / SS2022 一键部署与管理脚本
 # 协议: AnyTLS (TLS 自签证书) / Shadowsocks 2022 (2022-blake3-aes-256-gcm)
 # 核心: sing-box (最新稳定版)
-# 用法: 交互菜单 或 ./singbox-anytls.sh -auto [port] [sni] [password] / -ss2022 [port] [password] [name]
+# 用法: 交互菜单 或 ./singbox-anytls.sh -auto [-v6] [port] [sni] [password] / -ss2022 [-v6] [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="2"
+export SCRIPT_VERSION="2.1"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -113,24 +113,96 @@ _is_podman_environment() {
 
 # 公网 IP 获取 (带全局缓存)
 server_ip=""
+server_ip_v4=""
+server_ip_v6=""
+server_ip_v4_checked=false
+server_ip_v6_checked=false
+
+_fetch_public_ip_family() {
+    local family="$1" ip=""
+    if [ "$family" == "6" ]; then
+        ip=$(timeout 5 curl -fsS6 --max-time 2 https://icanhazip.com 2>/dev/null \
+            || timeout 5 curl -fsS6 --max-time 2 https://api6.ipify.org 2>/dev/null)
+        ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+        if [[ "$ip" == *":"* ]] && [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
+            echo "$ip"
+        fi
+    else
+        ip=$(timeout 5 curl -fsS4 --max-time 2 https://icanhazip.com 2>/dev/null \
+            || timeout 5 curl -fsS4 --max-time 2 https://ipinfo.io/ip 2>/dev/null)
+        ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$ip"
+        fi
+    fi
+}
+
+_ensure_ip_cache() {
+    local mode="${1:-auto}"
+    if [[ "$mode" == "v4" || "$mode" == "auto" ]] && [ "$server_ip_v4_checked" != "true" ]; then
+        server_ip_v4=$(_fetch_public_ip_family "4")
+        server_ip_v4_checked=true
+    fi
+    if [ "$mode" == "v6" ]; then
+        if [ "$server_ip_v6_checked" != "true" ]; then
+            server_ip_v6=$(_fetch_public_ip_family "6")
+            server_ip_v6_checked=true
+        fi
+        server_ip="$server_ip_v6"
+    elif [ "$mode" == "v4" ]; then
+        server_ip="$server_ip_v4"
+    else
+        if [ "$server_ip_v6_checked" != "true" ]; then
+            # auto 模式下若系统无全局 IPv6 地址则跳过探测，避免无谓超时
+            if ! command -v ip &>/dev/null || ip -6 addr show scope global 2>/dev/null | grep -q 'inet6'; then
+                server_ip_v6=$(_fetch_public_ip_family "6")
+                server_ip_v6_checked=true
+            fi
+        fi
+        server_ip="${server_ip_v4:-$server_ip_v6}"
+    fi
+}
+
 _get_public_ip() {
-    [ -n "$server_ip" ] && [ "$server_ip" != "null" ] && { echo "$server_ip"; return; }
-    local ip
-    ip=$(timeout 5 curl -fsS4 --max-time 2 https://icanhazip.com 2>/dev/null || timeout 5 curl -fsS4 --max-time 2 https://ipinfo.io/ip 2>/dev/null)
-    [ -z "$ip" ] && ip=$(timeout 5 curl -fsS6 --max-time 2 https://icanhazip.com 2>/dev/null || timeout 5 curl -fsS6 --max-time 2 https://ipinfo.io/ip 2>/dev/null)
-    server_ip="$ip"
-    echo "$ip"
+    local mode="${1:-auto}"
+    _ensure_ip_cache "$mode"
+    echo "$server_ip"
 }
 
 # 初始化公网 IP
 _init_server_ip() {
+    local mode="${1:-auto}"
+    if [ "$mode" == "v6" ]; then
+        _info "正在获取服务器公网 IPv6..."
+        _ensure_ip_cache "v6"
+        if [ -z "$server_ip" ]; then
+            _warn "自动获取服务器公网 IPv6 失败"
+        else
+            _success "当前服务器公网 IPv6: ${server_ip}"
+        fi
+        return 0
+    fi
+    if [ "$mode" == "v4" ]; then
+        _info "正在获取服务器公网 IPv4..."
+        _ensure_ip_cache "v4"
+        if [ -z "$server_ip" ]; then
+            _warn "自动获取服务器公网 IPv4 失败"
+        else
+            _success "当前服务器公网 IPv4: ${server_ip}"
+        fi
+        return 0
+    fi
     _info "正在获取服务器公网 IP..."
-    server_ip=$(_get_public_ip)
-    if [ -z "$server_ip" ] || [ "$server_ip" == "null" ]; then
+    _ensure_ip_cache "auto"
+    if [ -n "$server_ip_v4" ] && [ -n "$server_ip_v6" ]; then
+        _success "当前公网 IPv4: ${server_ip_v4} | IPv6: ${server_ip_v6}"
+    elif [ -n "$server_ip_v4" ]; then
+        _success "当前服务器公网 IP: ${server_ip_v4}"
+    elif [ -n "$server_ip_v6" ]; then
+        _success "当前服务器公网 IPv6: ${server_ip_v6}"
+    else
         server_ip=""
         _warn "自动获取服务器公网 IP 失败"
-    else
-        _success "当前服务器公网 IP: ${server_ip}"
     fi
 }
 
@@ -939,6 +1011,7 @@ _create_anytls_node() {
     local server_name="$3"
     local password="$4"
     local name="$5"
+    local ip_version="${6:-}"
 
     local tag="anytls-in-${port}"
 
@@ -976,10 +1049,14 @@ _create_anytls_node() {
 
     _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
 
-    # 保存元数据
+    # 保存元数据 (IPv6 链接偏好记录 ip_version: 6)
+    local meta_ip_ver=""
+    if [ "$ip_version" == "6" ] || { [ -z "$ip_version" ] && [[ "$node_ip" == *":"* ]]; }; then
+        meta_ip_ver="6"
+    fi
     local meta_json
-    meta_json=$(jq -n --arg n "$name" --arg sn "$server_name" --arg p "$password" \
-        '{name:$n, protocol:"anytls", server_name:$sn, password:$p}')
+    meta_json=$(jq -n --arg n "$name" --arg sn "$server_name" --arg p "$password" --arg iv "$meta_ip_ver" \
+        '{name:$n, protocol:"anytls", server_name:$sn, password:$p} + (if $iv == "6" then {ip_version:6} else {} end)')
     _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
 
     # 重启服务并进行健康检查
@@ -1024,7 +1101,7 @@ _create_anytls_node() {
 }
 
 _create_ss2022_node() {
-    local node_ip="$1" port="$2" password="$3" name="$4"
+    local node_ip="$1" port="$2" password="$3" name="$4" ip_version="${5:-}"
     local tag="ss-in-${port}"
     local method="2022-blake3-aes-256-gcm"
     _validate_ss_key "$password" || return 1
@@ -1050,9 +1127,13 @@ _create_ss2022_node() {
 
     _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
 
+    local meta_ip_ver=""
+    if [ "$ip_version" == "6" ] || { [ -z "$ip_version" ] && [[ "$node_ip" == *":"* ]]; }; then
+        meta_ip_ver="6"
+    fi
     local meta_json
-    meta_json=$(jq -n --arg n "$name" --arg m "$method" --arg pw "$password" \
-        '{name:$n, protocol:"shadowsocks", method:$m, password:$pw}')
+    meta_json=$(jq -n --arg n "$name" --arg m "$method" --arg pw "$password" --arg iv "$meta_ip_ver" \
+        '{name:$n, protocol:"shadowsocks", method:$m, password:$pw} + (if $iv == "6" then {ip_version:6} else {} end)')
     _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
 
     if ! _manage_service restart; then
@@ -1102,15 +1183,53 @@ _create_ss2022_node() {
 # ============================================================
 
 _prompt_node_ip() {
-    [ -z "$server_ip" ] && _init_server_ip
+    [ "$server_ip_v4_checked" != "true" ] && [ "$server_ip_v6_checked" != "true" ] && _init_server_ip "auto"
     NODE_INPUT_IP=""
-    if [ -n "$server_ip" ]; then
+    NODE_INPUT_IP_VERSION=""
+    local custom_ip=""
+    if [ -n "$server_ip_v4" ] && [ -n "$server_ip_v6" ]; then
+        read -p "请输入链接 IP 或域名 (回车 IPv4: ${server_ip_v4} | 输入 6/v6 用 IPv6: ${server_ip_v6}): " custom_ip
+        custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
+        custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
+        case "${custom_ip,,}" in
+            ""|4|v4)
+                NODE_INPUT_IP="$server_ip_v4"
+                NODE_INPUT_IP_VERSION="4"
+                ;;
+            6|v6)
+                NODE_INPUT_IP="$server_ip_v6"
+                NODE_INPUT_IP_VERSION="6"
+                ;;
+            *)
+                custom_ip="${custom_ip#[}"
+                custom_ip="${custom_ip%]}"
+                NODE_INPUT_IP="$custom_ip"
+                [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
+                ;;
+        esac
+    elif [ -n "$server_ip" ]; then
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
-        NODE_INPUT_IP=${custom_ip:-$server_ip}
+        custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
+        custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
+        if [ -z "$custom_ip" ]; then
+            NODE_INPUT_IP="$server_ip"
+            [[ "$server_ip" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
+        else
+            custom_ip="${custom_ip#[}"
+            custom_ip="${custom_ip%]}"
+            NODE_INPUT_IP="$custom_ip"
+            [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
+        fi
     else
         while [ -z "$NODE_INPUT_IP" ]; do
-            read -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " NODE_INPUT_IP
+            read -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " custom_ip
+            custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
+            custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
+            custom_ip="${custom_ip#[}"
+            custom_ip="${custom_ip%]}"
+            NODE_INPUT_IP="$custom_ip"
         done
+        [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
     fi
 }
 
@@ -1138,7 +1257,7 @@ _add_anytls() {
     local password="$input_pw"
     [ -z "$password" ] && { password=$(_generate_uuid) || return 1; }
     read -p "请输入节点名称 (默认: AnyTLS-${port}): " custom_name
-    _create_anytls_node "$node_ip" "$port" "$sni" "$password" "${custom_name:-AnyTLS-${port}}"
+    _create_anytls_node "$node_ip" "$port" "$sni" "$password" "${custom_name:-AnyTLS-${port}}" "$NODE_INPUT_IP_VERSION"
 }
 
 _add_ss2022() {
@@ -1155,7 +1274,7 @@ _add_ss2022() {
         _validate_ss_key "$input_pw" && { password="$input_pw"; break; }
     done
     read -p "请输入节点名称 (默认: SS2022-${port}): " custom_name
-    _create_ss2022_node "$node_ip" "$port" "$password" "${custom_name:-SS2022-${port}}"
+    _create_ss2022_node "$node_ip" "$port" "$password" "${custom_name:-SS2022-${port}}" "$NODE_INPUT_IP_VERSION"
 }
 
 _add_node() {
@@ -1177,23 +1296,36 @@ _add_node() {
 # ============================================================
 
 _view_nodes() {
-    local filter="${1:-}"
+    local filter="${1:-}" ip_mode="${2:-auto}"
     _info "--- 节点列表 ---"
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
         return
     fi
-    [ -z "$server_ip" ] && server_ip=$(_get_public_ip)
-    local link_ip="${server_ip:-<SERVER_IP>}"
-    [ -z "$server_ip" ] && _warn "未能获取公网 IP，链接中已使用 <SERVER_IP> 占位。"
-    link_ip=$(_format_link_ip "$link_ip")
+
+    local forced_link_ip="" default_link_ip="" v6_link_ip="" v6_warned=false
+    if [ "$ip_mode" == "v6" ]; then
+        _ensure_ip_cache "v6"
+        [ -z "$server_ip_v6" ] && { _error "未能获取服务器公网 IPv6 地址。"; return 1; }
+        forced_link_ip=$(_format_link_ip "$server_ip_v6")
+    elif [ "$ip_mode" == "v4" ]; then
+        _ensure_ip_cache "v4"
+        [ -z "$server_ip_v4" ] && { _error "未能获取服务器公网 IPv4 地址。"; return 1; }
+        forced_link_ip="$server_ip_v4"
+    else
+        _ensure_ip_cache "auto"
+        local default_raw="${server_ip_v4:-$server_ip_v6}"
+        [ -z "$default_raw" ] && _warn "未能获取公网 IP，默认链接中已使用 <SERVER_IP> 占位。"
+        default_link_ip=$(_format_link_ip "${default_raw:-<SERVER_IP>}")
+        [ -n "$server_ip_v6" ] && v6_link_ip=$(_format_link_ip "$server_ip_v6")
+    fi
 
     local idx=0 matched=0
     echo ""
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
-        local tag name password port proto badge relay_info
+        local tag name password port proto badge relay_info link_ip node_ip_ver
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
         proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')")
@@ -1204,6 +1336,30 @@ _view_nodes() {
             continue
         fi
         matched=$((matched + 1))
+
+        if [ -n "$forced_link_ip" ]; then
+            link_ip="$forced_link_ip"
+        else
+            node_ip_ver=$(printf '%s' "$entry" | jq -r '.value.ip_version // 0')
+            if [ "$node_ip_ver" == "6" ]; then
+                if [ -z "$v6_link_ip" ]; then
+                    _ensure_ip_cache "v6"
+                    if [ -n "$server_ip_v6" ]; then
+                        v6_link_ip=$(_format_link_ip "$server_ip_v6")
+                    else
+                        if [ "$v6_warned" != "true" ]; then
+                            _warn "未能获取公网 IPv6，标记为 IPv6 的节点已使用 <SERVER_IPV6> 占位。"
+                            v6_warned=true
+                        fi
+                        v6_link_ip="<SERVER_IPV6>"
+                    fi
+                fi
+                link_ip="$v6_link_ip"
+            else
+                link_ip="$default_link_ip"
+            fi
+        fi
+
         relay_info=$(_format_relay_info "$entry")
         if [ "$proto" == "shadowsocks" ]; then
             local method
@@ -2088,7 +2244,7 @@ _bind_node_relay() {
 }
 
 _view_relay_status() {
-    _info "---节点中转出站状态 ---"
+    _info "--- 节点中转出站状态 ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
@@ -2400,9 +2556,15 @@ _auto_deploy() {
     _check_root
     _detect_init_system
     _setup_sb_alias
-    _init_server_ip
+    _init_server_ip "${IP_MODE:-auto}"
     if [ -z "$server_ip" ]; then
-        _error "无法自动获取服务器公网 IP，部署中止。"
+        if [ "${IP_MODE:-auto}" == "v6" ]; then
+            _error "无法自动获取服务器公网 IPv6，部署中止。"
+        elif [ "${IP_MODE:-auto}" == "v4" ]; then
+            _error "无法自动获取服务器公网 IPv4，部署中止。"
+        else
+            _error "无法自动获取服务器公网 IP，部署中止。"
+        fi
         return 1
     fi
     _install_dependencies
@@ -2440,7 +2602,9 @@ _auto_deploy() {
     fi
 
     local name="AnyTLS-${auto_port}"
-    _create_anytls_node "$server_ip" "$auto_port" "$auto_sni" "$auto_password" "$name"
+    local ip_ver=""
+    [ "${IP_MODE:-auto}" == "v6" ] && ip_ver="6"
+    _create_anytls_node "$server_ip" "$auto_port" "$auto_sni" "$auto_password" "$name" "$ip_ver"
 }
 
 _auto_deploy_ss2022() {
@@ -2451,9 +2615,15 @@ _auto_deploy_ss2022() {
     _check_root
     _detect_init_system
     _setup_sb_alias
-    _init_server_ip
+    _init_server_ip "${IP_MODE:-auto}"
     if [ -z "$server_ip" ]; then
-        _error "无法自动获取服务器公网 IP，部署中止。"
+        if [ "${IP_MODE:-auto}" == "v6" ]; then
+            _error "无法自动获取服务器公网 IPv6，部署中止。"
+        elif [ "${IP_MODE:-auto}" == "v4" ]; then
+            _error "无法自动获取服务器公网 IPv4，部署中止。"
+        else
+            _error "无法自动获取服务器公网 IP，部署中止。"
+        fi
         return 1
     fi
     _install_dependencies
@@ -2483,7 +2653,9 @@ _auto_deploy_ss2022() {
     fi
 
     [ -z "$ss_name" ] && ss_name="SS2022-${ss_port}"
-    _create_ss2022_node "$server_ip" "$ss_port" "$ss_password" "$ss_name"
+    local ip_ver=""
+    [ "${IP_MODE:-auto}" == "v6" ] && ip_ver="6"
+    _create_ss2022_node "$server_ip" "$ss_port" "$ss_password" "$ss_name" "$ip_ver"
 }
 
 # ============================================================
@@ -2617,15 +2789,15 @@ _show_help() {
 
 常用子命令:
   (无参数)                  进入交互式管理菜单
-  info | i | url | u [筛选] 查看节点信息与分享链接 (可按序号/端口/名称筛选)
+  info | i | url | u [-v6|-v4] [筛选] 查看节点信息与分享链接 (默认按节点创建时的 IP 版本)
   status | st               查看 sing-box 服务状态
   start | stop | restart    启动 / 停止 / 重启 sing-box 服务
   log | logs [-f] [行数]    查看运行日志 (-f 实时跟踪，默认最近 50 行)
   fix                       校验并修复 config.json、metadata.json、证书与服务
   update                    更新 sing-box 核心
   self-update | upgrade     更新 sb 管理脚本
-  -auto [port] [sni] [pw]   一键自动部署 AnyTLS 节点
-  -ss2022 [port] [pw] [名]  一键自动部署 SS2022 节点
+  -auto [-v6] [port] [sni] [pw]   一键自动部署 AnyTLS 节点 (可选 -v6 链接用 IPv6)
+  -ss2022 [-v6] [port] [pw] [名]  一键自动部署 SS2022 节点 (可选 -v6 链接用 IPv6)
   help | -h | --help        显示此帮助信息
 HELP_EOF
 }
@@ -2633,6 +2805,18 @@ HELP_EOF
 # ============================================================
 # 入口
 # ============================================================
+
+# 提前摘出可选 -v6 / -v4 开关，放参数任意位置均生效
+IP_MODE="auto"
+FILTERED_ARGS=()
+for _arg in "$@"; do
+    case "$_arg" in
+        -v6|--v6|-6) IP_MODE="v6" ;;
+        -v4|--v4|-4) IP_MODE="v4" ;;
+        *) FILTERED_ARGS+=("$_arg") ;;
+    esac
+done
+set -- "${FILTERED_ARGS[@]}"
 
 case "${1:-}" in
     help|h|-h|--help)
@@ -2657,7 +2841,7 @@ case "${1:-}" in
         exit $?
         ;;
     info|i|url|u)
-        _view_nodes "${2:-}"
+        _view_nodes "${2:-}" "$IP_MODE"
         exit $?
         ;;
     status|st)
