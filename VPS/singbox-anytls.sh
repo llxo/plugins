@@ -6,13 +6,13 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # ============================================================
-# singbox-anytls.sh — 纯 AnyTLS 一键部署脚本
-# 协议: AnyTLS (TLS 自签证书)
+# singbox-anytls.sh — AnyTLS / SS2022 一键部署与管理脚本
+# 协议: AnyTLS (TLS 自签证书) / Shadowsocks 2022 (2022-blake3-aes-256-gcm)
 # 核心: sing-box (最新稳定版)
-# 用法: 交互菜单 或 ./singbox-anytls.sh -auto [port] [sni] [password]
+# 用法: 交互菜单 或 ./singbox-anytls.sh -auto [port] [sni] [password] / -ss2022 [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="1"
+export SCRIPT_VERSION="2"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -180,7 +180,7 @@ _check_port_in_config() {
 
 # 综合端口冲突检测
 _check_port_conflict() {
-    local port="$1" silent="${2:-false}"
+    local port="$1" silent="${2:-false}" check_udp="${3:-false}"
     if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
         [ "$silent" != "true" ] && _error "端口 ${port} 无效，应为 1-65535。"
         return 0
@@ -193,7 +193,73 @@ _check_port_conflict() {
         [ "$silent" != "true" ] && _error "TCP 端口 ${port} 已被系统占用。"
         return 0
     fi
+    if [ "$check_udp" == "true" ] && _check_port_occupied "$port" "udp"; then
+        [ "$silent" != "true" ] && _error "UDP 端口 ${port} 已被系统占用。"
+        return 0
+    fi
     return 1
+}
+
+_format_link_ip() {
+    local ip="$1"
+    if [[ "$ip" == *":"* ]] && [[ "$ip" != \[*\] ]]; then
+        printf '[%s]\n' "$ip"
+    else
+        printf '%s\n' "$ip"
+    fi
+}
+
+_node_port_from_tag() { printf '%s\n' "${1#*-in-}"; }
+
+_node_proto_from_tag_or_meta() {
+    if [[ "$1" == ss-in-* ]] || [ "${2:-}" == "shadowsocks" ]; then
+        echo "shadowsocks"
+    else
+        echo "anytls"
+    fi
+}
+
+_node_proto_badge() {
+    [ "$1" == "shadowsocks" ] && echo "[SS2022]" || echo "[AnyTLS]"
+}
+
+_format_relay_info() {
+    local entry="$1" en
+    en=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
+    if [ "$en" == "true" ]; then
+        local rn rs rp ru uot=""
+        rn=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
+        rs=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
+        rp=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
+        ru=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
+        [ "$ru" == "true" ] && uot=" ${YELLOW}[UoT]${NC}"
+        echo "${GREEN}中转 -> [${rn}] (${rs}:${rp})${NC}${uot}"
+    else
+        echo "${CYAN}默认直连 (direct)${NC}"
+    fi
+}
+
+_generate_ss_key() {
+    local key
+    key=$(openssl rand -base64 32 2>/dev/null)
+    [ -n "$key" ] || { _error "生成 2022-blake3-aes-256-gcm 密钥失败"; return 1; }
+    echo "$key"
+}
+
+_validate_ss_key() {
+    local key="$1" len=""
+    if [[ ! "$key" =~ ^[A-Za-z0-9+/=]+$ ]]; then
+        _error "密钥格式无效：2022-blake3-aes-256-gcm 需要 32 字节 Base64 密钥。"
+        return 1
+    fi
+    if ! len=$( (set -o pipefail; printf '%s' "$key" | base64 -d 2>/dev/null | wc -c | tr -d ' ') ); then
+        _error "密钥格式无效：2022-blake3-aes-256-gcm 需要 32 字节有效 Base64 密钥。"
+        return 1
+    fi
+    if [[ ! "$len" =~ ^[0-9]+$ ]] || [ "$len" -ne 32 ]; then
+        _error "密钥长度无效：需要 32 字节（当前解码长度: ${len:-0}）。"
+        return 1
+    fi
 }
 
 # PID 管理
@@ -882,8 +948,8 @@ _create_anytls_node() {
     _generate_self_signed_cert "$server_name" "$cert_path" "$key_path" || return 1
 
     # IPv6 处理
-    local link_ip="$node_ip"
-    [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
+    local link_ip
+    link_ip=$(_format_link_ip "$node_ip")
 
     # 生成 Inbound 配置
     # padding_scheme 设为空数组以启用 sing-box 内置的标准填充方案
@@ -913,7 +979,7 @@ _create_anytls_node() {
     # 保存元数据
     local meta_json
     meta_json=$(jq -n --arg n "$name" --arg sn "$server_name" --arg p "$password" \
-        '{name:$n, server_name:$sn, password:$p}')
+        '{name:$n, protocol:"anytls", server_name:$sn, password:$p}')
     _atomic_modify_json "$METADATA_FILE" '. + {($tag): $meta}' --arg tag "$tag" --argjson meta "$meta_json" || return 1
 
     # 重启服务并进行健康检查
@@ -961,10 +1027,11 @@ _create_ss2022_node() {
     local node_ip="$1" port="$2" password="$3" name="$4"
     local tag="ss-in-${port}"
     local method="2022-blake3-aes-256-gcm"
+    _validate_ss_key "$password" || return 1
 
     # IPv6 处理
-    local link_ip="$node_ip"
-    [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
+    local link_ip
+    link_ip=$(_format_link_ip "$node_ip")
 
     local inbound_json
     inbound_json=$(jq -n \
@@ -1009,6 +1076,9 @@ _create_ss2022_node() {
         _manage_service restart >/dev/null 2>&1 || true
         return 1
     fi
+    if ! _check_port_occupied "$port" "udp"; then
+        _warn "未检测到 UDP 端口 ${port} 处于监听状态，请确认 SS2022 UDP 转发需求。"
+    fi
 
     local ss_link="ss://${method}:$(_url_encode "$password")@${link_ip}:${port}#$(_url_encode "$name")"
 
@@ -1031,53 +1101,75 @@ _create_ss2022_node() {
 # 交互式创建
 # ============================================================
 
-_add_anytls() {
+_prompt_node_ip() {
     [ -z "$server_ip" ] && _init_server_ip
-    local node_ip=""
-
-    _info "--- 创建 AnyTLS 节点 ---"
-
-    # 输入 IP
+    NODE_INPUT_IP=""
     if [ -n "$server_ip" ]; then
         read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
-        node_ip=${custom_ip:-$server_ip}
+        NODE_INPUT_IP=${custom_ip:-$server_ip}
     else
-        while [ -z "$node_ip" ]; do
-            read -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " node_ip
+        while [ -z "$NODE_INPUT_IP" ]; do
+            read -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " NODE_INPUT_IP
         done
     fi
+}
 
-    # 输入端口
-    local port=""
+_prompt_node_port() {
+    local check_udp="${1:-false}"
+    NODE_INPUT_PORT=""
     while true; do
-        read -p "请输入监听端口 (回车随机生成): " port
-        if [ -z "$port" ]; then
-            port=$(_get_random_port)
-            _info "已生成随机端口: ${port}"
+        read -p "请输入监听端口 (回车随机生成): " NODE_INPUT_PORT
+        if [ -z "$NODE_INPUT_PORT" ]; then
+            NODE_INPUT_PORT=$(_get_random_port)
+            _info "已生成随机端口: ${NODE_INPUT_PORT}"
         fi
-        if _check_port_conflict "$port"; then
-            continue
-        fi
-        break
+        _check_port_conflict "$NODE_INPUT_PORT" "false" "$check_udp" || break
     done
+}
 
-    # 输入 SNI
+_add_anytls() {
+    _info "--- 创建 AnyTLS 节点 ---"
+    _prompt_node_ip
+    _prompt_node_port "false"
+    local node_ip="$NODE_INPUT_IP" port="$NODE_INPUT_PORT"
     read -p "请输入 SNI (默认: ${DEFAULT_SNI}): " sni
     sni=${sni:-"$DEFAULT_SNI"}
-
-    # 输入密码
     read -p "请输入密码/UUID (回车随机生成): " input_pw
     local password="$input_pw"
-    if [ -z "$password" ]; then
-        password=$(_generate_uuid) || return 1
-    fi
+    [ -z "$password" ] && { password=$(_generate_uuid) || return 1; }
+    read -p "请输入节点名称 (默认: AnyTLS-${port}): " custom_name
+    _create_anytls_node "$node_ip" "$port" "$sni" "$password" "${custom_name:-AnyTLS-${port}}"
+}
 
-    # 输入节点名称
-    local default_name="AnyTLS-${port}"
-    read -p "请输入节点名称 (默认: ${default_name}): " custom_name
-    local name=${custom_name:-$default_name}
+_add_ss2022() {
+    _info "--- 创建 SS2022 节点 (2022-blake3-aes-256-gcm) ---"
+    _prompt_node_ip
+    _prompt_node_port "true"
+    local node_ip="$NODE_INPUT_IP" port="$NODE_INPUT_PORT" password=""
+    while true; do
+        read -p "请输入 32 字节 Base64 密钥 (回车随机生成): " input_pw
+        if [ -z "$input_pw" ]; then
+            password=$(_generate_ss_key) || return 1
+            break
+        fi
+        _validate_ss_key "$input_pw" && { password="$input_pw"; break; }
+    done
+    read -p "请输入节点名称 (默认: SS2022-${port}): " custom_name
+    _create_ss2022_node "$node_ip" "$port" "$password" "${custom_name:-SS2022-${port}}"
+}
 
-    _create_anytls_node "$node_ip" "$port" "$sni" "$password" "$name"
+_add_node() {
+    _info "--- 创建节点 ---"
+    echo "  1) AnyTLS (TLS 自签证书)"
+    echo "  2) SS2022 (2022-blake3-aes-256-gcm)"
+    echo "  0) 返回"
+    read -p "请选择协议 [0-2]: " proto_choice
+    case "$proto_choice" in
+        1) _add_anytls ;;
+        2) _add_ss2022 ;;
+        0|"") return 0 ;;
+        *) _error "无效选择" ;;
+    esac
 }
 
 # ============================================================
@@ -1087,85 +1179,55 @@ _add_anytls() {
 _view_nodes() {
     local filter="${1:-}"
     _info "--- 节点列表 ---"
-
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
         return
     fi
-
     [ -z "$server_ip" ] && server_ip=$(_get_public_ip)
     local link_ip="${server_ip:-<SERVER_IP>}"
     [ -z "$server_ip" ] && _warn "未能获取公网 IP，链接中已使用 <SERVER_IP> 占位。"
-    [[ "$link_ip" == *":"* ]] && link_ip="[${link_ip}]"
+    link_ip=$(_format_link_ip "$link_ip")
 
     local idx=0 matched=0
     echo ""
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
-        local tag name password port proto
+        local tag name password port proto badge relay_info
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-        proto=$(printf '%s' "$entry" | jq -r '.value.protocol // "anytls"')
+        proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')")
+        badge=$(_node_proto_badge "$proto")
+        port=$(_node_port_from_tag "$tag")
         password=$(printf '%s' "$entry" | jq -r '.value.password // ""')
-
-        if [[ "$tag" == ss-in-* ]] || [ "$proto" == "shadowsocks" ]; then
-            port="${tag#ss-in-}"
-            if [ -n "$filter" ] && [ "$filter" != "$idx" ] && [ "$filter" != "$port" ] && [ "$filter" != "$name" ] && [ "$filter" != "$tag" ]; then
-                continue
-            fi
-            matched=$((matched + 1))
+        if [ -n "$filter" ] && [ "$filter" != "$idx" ] && [ "$filter" != "$port" ] && [ "$filter" != "$name" ] && [ "$filter" != "$tag" ]; then
+            continue
+        fi
+        matched=$((matched + 1))
+        relay_info=$(_format_relay_info "$entry")
+        if [ "$proto" == "shadowsocks" ]; then
             local method
             method=$(printf '%s' "$entry" | jq -r '.value.method // "2022-blake3-aes-256-gcm"')
-            if [ -z "$password" ] && [ -s "$CONFIG_FILE" ]; then
-                password=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .password // ""' "$CONFIG_FILE" 2>/dev/null)
-            fi
+            [ -z "$password" ] && [ -s "$CONFIG_FILE" ] && password=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .password // ""' "$CONFIG_FILE" 2>/dev/null)
             local ss_link="ss://${method}:$(_url_encode "$password")@${link_ip}:${port}#$(_url_encode "$name")"
-            echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}[SS2022]${NC}"
+            echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC}"
             echo -e "      端口: ${CYAN}${port}${NC}  加密: ${CYAN}${method}${NC}"
+            echo -e "      出站: ${relay_info}"
             echo -e "      密钥: ${CYAN}${password}${NC}"
             echo -e "      ${YELLOW}${ss_link}${NC}"
             echo ""
             continue
         fi
-
-        local sn cert_path
+        local sn cert_path="${SINGBOX_DIR}/${tag}.pem"
         sn=$(printf '%s' "$entry" | jq -r '.value.server_name // "未知"')
-        port="${tag#anytls-in-}"
-        if [ -n "$filter" ] && [ "$filter" != "$idx" ] && [ "$filter" != "$port" ] && [ "$filter" != "$name" ] && [ "$filter" != "$tag" ]; then
-            continue
-        fi
-        matched=$((matched + 1))
-
-        # 如果 metadata 中没有 password，从 config.json 读取
-        if [ -z "$password" ] && [ -s "$CONFIG_FILE" ]; then
-            password=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .users[0].password // ""' "$CONFIG_FILE" 2>/dev/null)
-        fi
-
-        cert_path="${SINGBOX_DIR}/${tag}.pem"
-
-        local relay_info=""
-        local relay_enabled
-        relay_enabled=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
-        if [ "$relay_enabled" == "true" ]; then
-            local r_name r_server r_port r_uot r_uot_tag=""
-            r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
-            r_server=$(printf '%s' "$entry" | jq -r '.value.relay.server // ""')
-            r_port=$(printf '%s' "$entry" | jq -r '.value.relay.port // ""')
-            r_uot=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
-            [ "$r_uot" == "true" ] && r_uot_tag=" ${YELLOW}[UoT]${NC}"
-            relay_info="${GREEN}中转 -> [${r_name}] (${r_server}:${r_port})${NC}${r_uot_tag}"
-        else
-            relay_info="${CYAN}默认直连 (direct)${NC}"
-        fi
-
-        echo -e "  ${GREEN}[${idx}]${NC} ${name}"
+        [ -z "$password" ] && [ -s "$CONFIG_FILE" ] && password=$(jq -r --arg tag "$tag" '.inbounds[]? | select(.tag == $tag) | .users[0].password // ""' "$CONFIG_FILE" 2>/dev/null)
+        echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC}"
         echo -e "      端口: ${CYAN}${port}${NC}  SNI: ${CYAN}${sn}${NC}"
         echo -e "      出站: ${relay_info}"
         echo -e "      密码: ${CYAN}${password}${NC}"
         _print_node_share_lines "$password" "$link_ip" "$port" "$sn" "$name" "$cert_path" "      "
         echo ""
-    done < <(jq -c 'to_entries[]' "$METADATA_FILE" 2>/dev/null)
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 
     if [ "$idx" -eq 0 ]; then
         _warn "暂无节点。"
@@ -1193,14 +1255,16 @@ _delete_node() {
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
-        local tag name port
+        local tag name port proto badge
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-        port="${tag#*-in-}"
+        proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')")
+        badge=$(_node_proto_badge "$proto")
+        port=$(_node_port_from_tag "$tag")
         tags+=("$tag")
         names+=("$name")
-        echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port})"
-    done < <(jq -c 'to_entries[]' "$METADATA_FILE" 2>/dev/null)
+        echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port})"
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 
     if [ "$idx" -eq 0 ]; then
         _warn "暂无可删除的节点。"
@@ -1229,26 +1293,36 @@ _delete_node() {
         return
     fi
 
-    # 删除 inbound，以及关联的中转 outbound 和路由规则
-    local relay_out_tag="relay-out-${target_port}"
-    _atomic_modify_json "$CONFIG_FILE" '
+    local cfg_bak meta_bak cp_p="" kp_p="" cb="" kb="" relay_out_tag="relay-out-${target_port}"
+    cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+    meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+    cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
+    if ! _atomic_modify_json "$CONFIG_FILE" '
         .inbounds = ((.inbounds // []) | map(select(.tag != $tag))) |
         .outbounds = ((.outbounds // []) | map(select(.tag != $out_tag))) |
         if .route and .route.rules then
             .route.rules = (.route.rules | map(select((.inbound // []) | index($tag) | not)))
         else . end
-    ' --arg tag "$target_tag" --arg out_tag "$relay_out_tag" || return 1
-
-    # 删除 metadata
-    _atomic_modify_json "$METADATA_FILE" 'del(.[$tag])' --arg tag "$target_tag" || return 1
-
-    # 删除证书文件 (AnyTLS)
-    if [[ "$target_tag" == anytls-in-* ]]; then
-        rm -f "${SINGBOX_DIR}/${target_tag}.pem" "${SINGBOX_DIR}/${target_tag}.key"
+    ' --arg tag "$target_tag" --arg out_tag "$relay_out_tag"; then
+        rm -f "$cfg_bak" "$meta_bak"; return 1
     fi
-
-    # 重启服务
-    _manage_service restart
+    if ! _atomic_modify_json "$METADATA_FILE" 'del(.[$tag])' --arg tag "$target_tag"; then
+        mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1
+    fi
+    if [[ "$target_tag" == anytls-in-* ]]; then
+        cp_p="${SINGBOX_DIR}/${target_tag}.pem"; kp_p="${SINGBOX_DIR}/${target_tag}.key"
+        [ -f "$cp_p" ] && cb=$(mktemp "${cp_p}.bak.XXXXXX") && mv -f "$cp_p" "$cb"
+        [ -f "$kp_p" ] && kb=$(mktemp "${kp_p}.bak.XXXXXX") && mv -f "$kp_p" "$kb"
+    fi
+    if ! _manage_service restart; then
+        _error "删除节点后重启失败，正在回滚..."
+        mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
+        [ -n "$cb" ] && [ -f "$cb" ] && mv -f "$cb" "$cp_p"
+        [ -n "$kb" ] && [ -f "$kb" ] && mv -f "$kb" "$kp_p"
+        _manage_service restart >/dev/null 2>&1 || true
+        return 1
+    fi
+    rm -f "$cfg_bak" "$meta_bak" "$cb" "$kb"
     _success "节点 [${target_name}] 已删除。"
 }
 
@@ -1257,170 +1331,181 @@ _delete_node() {
 # ============================================================
 
 _modify_node() {
-    _info "--- 修改 AnyTLS 节点 ---"
-
+    _info "--- 修改节点 ---"
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无可修改的节点。"
         return
     fi
-
-    # 列出节点
-    local -a tags=()
-    local -a names=()
+    local -a tags=() names=() protos=()
     local idx=0
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
-        local tag name port
+        local tag name port proto badge
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-        port="${tag#anytls-in-}"
-        tags+=("$tag")
-        names+=("$name")
-        echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port})"
-    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
-
-    if [ "$idx" -eq 0 ]; then
-        _warn "暂无可修改的节点。"
-        return
-    fi
-
+        proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')")
+        badge=$(_node_proto_badge "$proto")
+        port=$(_node_port_from_tag "$tag")
+        tags+=("$tag"); names+=("$name"); protos+=("$proto")
+        echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port})"
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
+    [ "$idx" -eq 0 ] && { _warn "暂无可修改的节点。"; return; }
     echo "  [0] 返回"
     read -p "请选择要修改的节点 [0-${idx}]: " choice
-
-    if [ "$choice" == "0" ] || [ -z "$choice" ]; then
-        return
-    fi
-
+    [ "$choice" == "0" ] || [ -z "$choice" ] && return
     if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "$idx" ]; then
-        _error "无效选择"
-        return 1
+        _error "无效选择"; return 1
     fi
 
-    local target_tag="${tags[$((choice-1))]}"
-    local target_name="${names[$((choice-1))]}"
-    local old_port="${target_tag#anytls-in-}"
+    local target_tag="${tags[$((choice-1))]}" target_name="${names[$((choice-1))]}"
+    local target_proto="${protos[$((choice-1))]}" target_badge old_port mod_action=""
+    target_badge=$(_node_proto_badge "$target_proto")
+    old_port=$(_node_port_from_tag "$target_tag")
 
     echo ""
-    echo "修改选项:"
+    echo -e "已选择: ${GREEN}${target_name}${NC} ${CYAN}${target_badge}${NC} (端口: ${old_port})"
     echo "  1) 修改端口"
-    echo "  2) 修改密码"
-    echo "  3) 修改 SNI"
-    echo "  4) 修改节点名称"
-    echo "  0) 返回"
-    read -p "请选择 [0-4]: " mod_choice
+    if [ "$target_proto" == "shadowsocks" ]; then
+        echo "  2) 修改密钥"
+        echo "  3) 修改节点名称"
+        echo "  0) 返回"
+        read -p "请选择 [0-3]: " mc
+        case "$mc" in 1) mod_action="port";; 2) mod_action="secret";; 3) mod_action="name";; 0) return;; *) _error "无效选择"; return 1;; esac
+    else
+        echo "  2) 修改密码"
+        echo "  3) 修改 SNI"
+        echo "  4) 修改节点名称"
+        echo "  0) 返回"
+        read -p "请选择 [0-4]: " mc
+        case "$mc" in 1) mod_action="port";; 2) mod_action="secret";; 3) mod_action="sni";; 4) mod_action="name";; 0) return;; *) _error "无效选择"; return 1;; esac
+    fi
 
-    case "$mod_choice" in
-        1)
-            local new_port
+    local cfg_bak="" meta_bak=""
+    case "$mod_action" in
+        port)
+            local check_udp="false" new_port
+            [ "$target_proto" == "shadowsocks" ] && check_udp="true"
             while true; do
                 read -p "请输入新端口 (当前: ${old_port}): " new_port
                 [ -z "$new_port" ] && { _warn "已取消"; return; }
-                if [ "$new_port" == "$old_port" ]; then
-                    _warn "端口未变化"
-                    return
-                fi
-                if _check_port_conflict "$new_port"; then
-                    continue
-                fi
-                break
+                [ "$new_port" == "$old_port" ] && { _warn "端口未变化"; return; }
+                _check_port_conflict "$new_port" "false" "$check_udp" || break
             done
+            local prefix="anytls-in-"
+            [ "$target_proto" == "shadowsocks" ] && prefix="ss-in-"
+            local new_tag="${prefix}${new_port}"
+            local old_cert="${SINGBOX_DIR}/${target_tag}.pem" old_key="${SINGBOX_DIR}/${target_tag}.key"
+            local new_cert="${SINGBOX_DIR}/${new_tag}.pem" new_key="${SINGBOX_DIR}/${new_tag}.key"
+            local old_out="relay-out-${old_port}" new_out="relay-out-${new_port}"
 
-            local new_tag="anytls-in-${new_port}"
-            local old_cert="${SINGBOX_DIR}/${target_tag}.pem"
-            local old_key="${SINGBOX_DIR}/${target_tag}.key"
-            local new_cert="${SINGBOX_DIR}/${new_tag}.pem"
-            local new_key="${SINGBOX_DIR}/${new_tag}.key"
+            cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+            meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+            cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
 
-            local old_relay_out="relay-out-${old_port}"
-            local new_relay_out="relay-out-${new_port}"
-
-            # 更新 config.json: 修改 tag、端口、证书路径及中转出站/路由规则
-            _atomic_modify_json "$CONFIG_FILE" '
-                .inbounds |= map(
-                    if .tag == $old_tag then
-                        .tag = $new_tag |
-                        .listen_port = ($new_port | tonumber) |
-                        .tls.certificate_path = $new_cert |
-                        .tls.key_path = $new_key
-                    else . end
-                ) |
-                .outbounds |= map(
-                    if .tag == $old_out then
-                        .tag = $new_out
-                    else . end
-                ) |
+            if ! _atomic_modify_json "$CONFIG_FILE" '
+                .inbounds |= map(if .tag == $old_tag then
+                    .tag = $new_tag | .listen_port = ($new_port | tonumber) |
+                    if $proto == "anytls" then .tls.certificate_path = $new_cert | .tls.key_path = $new_key else . end
+                else . end) |
+                .outbounds |= map(if .tag == $old_out then .tag = $new_out else . end) |
                 if .route and .route.rules then
-                    .route.rules |= map(
-                        if (.inbound // []) | index($old_tag) then
-                            .inbound = [.inbound[] | if . == $old_tag then $new_tag else . end] |
-                            .outbound = (if .outbound == $old_out then $new_out else .outbound end)
-                        else . end
-                    )
+                    .route.rules |= map(if (.inbound // []) | index($old_tag) then
+                        .inbound = [.inbound[] | if . == $old_tag then $new_tag else . end] |
+                        .outbound = (if .outbound == $old_out then $new_out else .outbound end)
+                    else . end)
                 else . end
-            ' --arg old_tag "$target_tag" --arg new_tag "$new_tag" \
-              --arg old_out "$old_relay_out" --arg new_out "$new_relay_out" \
-              --arg new_port "$new_port" --arg new_cert "$new_cert" --arg new_key "$new_key" || return 1
-
-            # 更新 metadata
+            ' --arg old_tag "$target_tag" --arg new_tag "$new_tag" --arg old_out "$old_out" --arg new_out "$new_out" \
+              --arg new_port "$new_port" --arg proto "$target_proto" --arg new_cert "$new_cert" --arg new_key "$new_key"; then
+                rm -f "$cfg_bak" "$meta_bak"; return 1
+            fi
             local meta_val
             meta_val=$(jq --arg tag "$target_tag" '.[$tag]' "$METADATA_FILE")
-            _atomic_modify_json "$METADATA_FILE" 'del(.[$old]) | . + {($new): $val}' \
-                --arg old "$target_tag" --arg new "$new_tag" --argjson val "$meta_val" || return 1
-
-            # 重命名证书文件
-            [ -f "$old_cert" ] && mv -f "$old_cert" "$new_cert"
-            [ -f "$old_key" ] && mv -f "$old_key" "$new_key"
-
-            _manage_service restart
+            if ! _atomic_modify_json "$METADATA_FILE" 'del(.[$old]) | . + {($new): $val}' \
+                --arg old "$target_tag" --arg new "$new_tag" --argjson val "$meta_val"; then
+                mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1
+            fi
+            local moved_c=false moved_k=false
+            if [ "$target_proto" == "anytls" ]; then
+                [ -f "$old_cert" ] && mv -f "$old_cert" "$new_cert" && moved_c=true
+                [ -f "$old_key" ] && mv -f "$old_key" "$new_key" && moved_k=true
+            fi
+            if ! _manage_service restart || ! _check_port_occupied "$new_port" "tcp"; then
+                _error "修改端口后重启失败或新端口未监听，正在回滚..."
+                mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
+                [ "$moved_c" == "true" ] && [ -f "$new_cert" ] && mv -f "$new_cert" "$old_cert"
+                [ "$moved_k" == "true" ] && [ -f "$new_key" ] && mv -f "$new_key" "$old_key"
+                _manage_service restart >/dev/null 2>&1 || true
+                return 1
+            fi
+            rm -f "$cfg_bak" "$meta_bak"
+            if [ "$target_proto" == "shadowsocks" ] && ! _check_port_occupied "$new_port" "udp"; then
+                _warn "未检测到 UDP 端口 ${new_port} 处于监听状态，请确认 SS2022 UDP 转发需求。"
+            fi
             _success "端口已修改: ${old_port} → ${new_port}"
             ;;
-        2)
-            read -p "请输入新密码 (回车随机生成): " new_pw
-            if [ -z "$new_pw" ]; then
-                new_pw=$(_generate_uuid) || return 1
+        secret)
+            local new_pw=""
+            if [ "$target_proto" == "shadowsocks" ]; then
+                while true; do
+                    read -p "请输入新 32 字节 Base64 密钥 (回车随机生成): " new_pw
+                    if [ -z "$new_pw" ]; then new_pw=$(_generate_ss_key) || return 1; break; fi
+                    _validate_ss_key "$new_pw" && break
+                done
+            else
+                read -p "请输入新密码 (回车随机生成): " new_pw
+                [ -z "$new_pw" ] && { new_pw=$(_generate_uuid) || return 1; }
             fi
-
-            _atomic_modify_json "$CONFIG_FILE" '
-                .inbounds |= map(
-                    if .tag == $tag then .users[0].password = $pw else . end
-                )
-            ' --arg tag "$target_tag" --arg pw "$new_pw" || return 1
-
-            _atomic_modify_json "$METADATA_FILE" '.[$tag].password = $pw' \
-                --arg tag "$target_tag" --arg pw "$new_pw" || return 1
-
-            _manage_service restart
-            _success "密码已修改"
+            cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+            meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+            cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
+            if ! _atomic_modify_json "$CONFIG_FILE" '
+                .inbounds |= map(if .tag == $tag then
+                    if $proto == "shadowsocks" then .password = $pw else .users[0].password = $pw end
+                else . end)
+            ' --arg tag "$target_tag" --arg proto "$target_proto" --arg pw "$new_pw"; then
+                rm -f "$cfg_bak" "$meta_bak"; return 1
+            fi
+            if ! _atomic_modify_json "$METADATA_FILE" '.[$tag].password = $pw' --arg tag "$target_tag" --arg pw "$new_pw"; then
+                mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1
+            fi
+            if ! _manage_service restart; then
+                _error "修改后重启失败，正在回滚..."
+                mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
+                _manage_service restart >/dev/null 2>&1 || true
+                return 1
+            fi
+            rm -f "$cfg_bak" "$meta_bak"
+            [ "$target_proto" == "shadowsocks" ] && _success "密钥已修改" || _success "密码已修改"
             ;;
-        3)
-            local old_sn
+        sni)
+            local old_sn cert_path="${SINGBOX_DIR}/${target_tag}.pem" key_path="${SINGBOX_DIR}/${target_tag}.key" cb="" kb=""
             old_sn=$(jq -r --arg tag "$target_tag" '.[$tag].server_name // "unknown"' "$METADATA_FILE")
             read -p "请输入新 SNI (当前: ${old_sn}): " new_sn
             [ -z "$new_sn" ] && { _warn "已取消"; return; }
-
-            # 重新生成证书
-            local cert_path="${SINGBOX_DIR}/${target_tag}.pem"
-            local key_path="${SINGBOX_DIR}/${target_tag}.key"
-            _generate_self_signed_cert "$new_sn" "$cert_path" "$key_path" || return 1
-
-            _atomic_modify_json "$METADATA_FILE" '.[$tag].server_name = $sn' \
-                --arg tag "$target_tag" --arg sn "$new_sn" || return 1
-
-            _manage_service restart
+            meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || return 1
+            cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$meta_bak"; return 1; }
+            [ -f "$cert_path" ] && cb=$(mktemp "${cert_path}.bak.XXXXXX") && cp -p "$cert_path" "$cb"
+            [ -f "$key_path" ] && kb=$(mktemp "${key_path}.bak.XXXXXX") && cp -p "$key_path" "$kb"
+            if ! _generate_self_signed_cert "$new_sn" "$cert_path" "$key_path" || \
+               ! _atomic_modify_json "$METADATA_FILE" '.[$tag].server_name = $sn' --arg tag "$target_tag" --arg sn "$new_sn" || \
+               ! _manage_service restart; then
+                _error "SNI 修改失败，正在回滚..."
+                [ -n "$cb" ] && [ -f "$cb" ] && mv -f "$cb" "$cert_path"
+                [ -n "$kb" ] && [ -f "$kb" ] && mv -f "$kb" "$key_path"
+                mv -f "$meta_bak" "$METADATA_FILE"
+                _manage_service restart >/dev/null 2>&1 || true
+                return 1
+            fi
+            rm -f "$meta_bak" "$cb" "$kb"
             _success "SNI 已修改: ${old_sn} → ${new_sn}"
             ;;
-        4)
+        name)
             read -p "请输入新节点名称 (当前: ${target_name}): " new_name
             [ -z "$new_name" ] && { _warn "已取消"; return; }
-
-            _atomic_modify_json "$METADATA_FILE" '.[$tag].name = $name' \
-                --arg tag "$target_tag" --arg name "$new_name" || return 1
-
+            _atomic_modify_json "$METADATA_FILE" '.[$tag].name = $name' --arg tag "$target_tag" --arg name "$new_name" || return 1
             _success "节点名称已修改: ${target_name} → ${new_name}"
             ;;
-        0) return ;;
-        *) _error "无效选择" ;;
     esac
 }
 
@@ -1510,7 +1595,7 @@ _fix_config() {
             if ! jq -e --arg tag "$tag" 'has($tag)' "$METADATA_FILE" >/dev/null 2>&1; then
                 pw=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
                 _atomic_modify_json "$METADATA_FILE" \
-                    '. + {($tag): {name: $name, server_name: $sni, password: $pw}}' \
+                    '. + {($tag): {name: $name, protocol: "anytls", server_name: $sni, password: $pw}}' \
                     --arg tag "$tag" --arg name "AnyTLS-${port:-$tag}" --arg sni "$sni" --arg pw "$pw" || return 1
                 _info "已补全 metadata.json 条目: ${tag}"
             fi
@@ -1661,13 +1746,13 @@ _self_update() {
     }
 
     _info "正在下载最新脚本..."
-    local dl_ok=false
+    local dl_ok=false update_url="${SCRIPT_UPDATE_URL}?t=$(date +%s)"
     if command -v curl &>/dev/null; then
-        if curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 "$SCRIPT_UPDATE_URL" -o "$staged_file" 2>/dev/null; then
+        if curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 "$update_url" -o "$staged_file" 2>/dev/null; then
             dl_ok=true
         fi
     elif command -v wget &>/dev/null; then
-        if wget -q --https-only --timeout=20 -O "$staged_file" "$SCRIPT_UPDATE_URL" 2>/dev/null; then
+        if wget -q --https-only --timeout=20 -O "$staged_file" "$update_url" 2>/dev/null; then
             dl_ok=true
         fi
     else
@@ -1724,7 +1809,8 @@ _self_update() {
 # 解析 Shadowsocks 链接 (支持 SIP002 等标准格式)
 _parse_ss_link() {
     local raw_link="$1"
-    raw_link=$(echo "$raw_link" | xargs)
+    raw_link="${raw_link#"${raw_link%%[![:space:]]*}"}"
+    raw_link="${raw_link%"${raw_link##*[![:space:]]}"}"
     [[ "$raw_link" =~ ^ss:// ]] || { _error "链接格式不正确，必须以 ss:// 开头"; return 1; }
 
     local content="${raw_link#ss://}"
@@ -1838,10 +1924,10 @@ _ensure_route_block() {
 }
 
 _bind_node_relay() {
-    _info "--- 绑定/更换 AnyTLS 节点中转 ---"
+    _info "--- 绑定/更换节点中转 ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
-        _warn "当前机器暂无 AnyTLS 节点，请先通过菜单 [1] 创建节点。"
+        _warn "当前机器暂无节点，请先通过菜单 [1] 创建节点。"
         return 1
     fi
 
@@ -1851,14 +1937,14 @@ _bind_node_relay() {
     local idx=0
 
     echo ""
-    echo "请选择要绑定中转的 AnyTLS 节点:"
+    echo "请选择要绑定中转的节点:"
     while IFS= read -r entry; do
         [ -n "$entry" ] || continue
         idx=$((idx + 1))
         local tag name port relay_status
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-        port="${tag#anytls-in-}"
+        port=$(_node_port_from_tag "$tag")
         local is_relayed
         is_relayed=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
         if [ "$is_relayed" == "true" ]; then
@@ -1871,11 +1957,12 @@ _bind_node_relay() {
         tags+=("$tag")
         names+=("$name")
         ports+=("$port")
-        echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port}) ${relay_status}"
-    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
+        local proto badge; proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')"); badge=$(_node_proto_badge "$proto")
+        echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port}) ${relay_status}"
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 
     if [ "$idx" -eq 0 ]; then
-        _warn "暂无可操作的 AnyTLS 节点。"
+        _warn "暂无可操作的节点。"
         return 1
     fi
 
@@ -1895,7 +1982,7 @@ _bind_node_relay() {
     local relay_out_tag="relay-out-${selected_port}"
 
     echo ""
-    echo -e "已选择 AnyTLS 节点: ${GREEN}${selected_name}${NC} (端口: ${selected_port})"
+    echo -e "已选择节点: ${GREEN}${selected_name}${NC} (端口: ${selected_port})"
     read -p "请粘贴目标 Shadowsocks 分享链接 (ss://...): " input_ss_link
 
     if ! _parse_ss_link "$input_ss_link"; then
@@ -1929,7 +2016,11 @@ _bind_node_relay() {
         return 0
     fi
 
-    _ensure_route_block || return 1
+    local cfg_bak meta_bak
+    cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+    meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+    cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
+    if ! _ensure_route_block; then rm -f "$cfg_bak" "$meta_bak"; return 1; fi
 
     local new_outbound_json
     new_outbound_json=$(jq -n \
@@ -1961,7 +2052,7 @@ _bind_node_relay() {
         .outbounds = ((.outbounds // []) | map(select(.tag != $out_tag))) + [$new_out] |
         .route.rules = ((.route.rules // []) | map(select((.inbound // []) | index($in_tag) | not))) + [$new_rule]
     ' --arg out_tag "$relay_out_tag" --arg in_tag "$selected_tag" \
-      --argjson new_out "$new_outbound_json" --argjson new_rule "$new_rule_json" || return 1
+      --argjson new_out "$new_outbound_json" --argjson new_rule "$new_rule_json" || { mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1; }
 
     local relay_meta
     relay_meta=$(jq -n \
@@ -1981,38 +2072,23 @@ _bind_node_relay() {
         }')
 
     _atomic_modify_json "$METADATA_FILE" '.[$tag].relay = $relay' \
-        --arg tag "$selected_tag" --argjson relay "$relay_meta" || return 1
+        --arg tag "$selected_tag" --argjson relay "$relay_meta" || { mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1; }
 
-    # 重启服务并进行存活检查
-    if ! _manage_service restart; then
-        _error "中转规则应用后服务启动失败，正在回滚..."
-        _atomic_modify_json "$CONFIG_FILE" '
-            .outbounds = ((.outbounds // []) | map(select(.tag != $out_tag))) |
-            .route.rules = ((.route.rules // []) | map(select((.inbound // []) | index($in_tag) | not)))
-        ' --arg out_tag "$relay_out_tag" --arg in_tag "$selected_tag"
-        _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].relay)' --arg tag "$selected_tag"
+    # 重启服务并存活检查，失败时恢复快照（保留原有中转）
+    if ! _manage_service restart || ! (sleep 1; _check_port_occupied "$selected_port" "tcp"); then
+        _error "中转应用后服务启动失败或端口 ${selected_port} 未监听，正在回滚..."
+        mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
         _manage_service restart >/dev/null 2>&1 || true
         return 1
     fi
+    rm -f "$cfg_bak" "$meta_bak"
 
-    sleep 1
-    if ! _check_port_occupied "$selected_port" "tcp"; then
-        _error "中转生效后端口 ${selected_port} 未处于监听状态，正在回滚..."
-        _atomic_modify_json "$CONFIG_FILE" '
-            .outbounds = ((.outbounds // []) | map(select(.tag != $out_tag))) |
-            .route.rules = ((.route.rules // []) | map(select((.inbound // []) | index($in_tag) | not)))
-        ' --arg out_tag "$relay_out_tag" --arg in_tag "$selected_tag"
-        _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].relay)' --arg tag "$selected_tag"
-        _manage_service restart >/dev/null 2>&1 || true
-        return 1
-    fi
-
-    _success "AnyTLS 节点 [${selected_name}] 已成功绑定中转 [${PARSED_SS_NAME}]！"
+    _success "节点 [${selected_name}] 已成功绑定中转 [${PARSED_SS_NAME}]！"
     _info "客户端连接方式不变（连接本机的 ${selected_name} 节点），流量将由本机转发至目标 Shadowsocks 节点。"
 }
 
 _view_relay_status() {
-    _info "--- AnyTLS 节点中转出站状态 ---"
+    _info "---节点中转出站状态 ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
@@ -2027,10 +2103,11 @@ _view_relay_status() {
         local tag name port is_relayed
         tag=$(printf '%s' "$entry" | jq -r '.key')
         name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-        port="${tag#anytls-in-}"
+        port=$(_node_port_from_tag "$tag")
         is_relayed=$(printf '%s' "$entry" | jq -r '.value.relay.enabled // false')
 
-        echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port})"
+        local proto badge; proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')"); badge=$(_node_proto_badge "$proto")
+        echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port})"
         if [ "$is_relayed" == "true" ]; then
             local r_name r_server r_port r_method r_uot
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
@@ -2049,11 +2126,11 @@ _view_relay_status() {
             echo -e "      模式: ${CYAN}默认直连出站 (direct)${NC}"
         fi
         echo ""
-    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 }
 
 _unbind_node_relay() {
-    _info "--- 解除 AnyTLS 节点中转 (恢复直连) ---"
+    _info "--- 解除节点中转 (恢复直连) ---"
 
     if [ ! -s "$METADATA_FILE" ] || [ "$(jq 'length' "$METADATA_FILE" 2>/dev/null)" == "0" ]; then
         _warn "暂无节点。"
@@ -2075,15 +2152,16 @@ _unbind_node_relay() {
             local tag name port r_name
             tag=$(printf '%s' "$entry" | jq -r '.key')
             name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-            port="${tag#anytls-in-}"
+            port=$(_node_port_from_tag "$tag")
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
             relayed_tags+=("$tag")
             relayed_names+=("$name")
             relayed_ports+=("$port")
             relayed_targets+=("$r_name")
-            echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port}) -> ${YELLOW}[${r_name}]${NC}"
+            local proto badge; proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')"); badge=$(_node_proto_badge "$proto")
+            echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port}) -> ${YELLOW}[${r_name}]${NC}"
         fi
-    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 
     if [ "$idx" -eq 0 ]; then
         _info "当前没有任何节点绑定了中转，全部节点均为直连出站。"
@@ -2111,16 +2189,28 @@ _unbind_node_relay() {
         return 0
     fi
 
-    _atomic_modify_json "$CONFIG_FILE" '
+    local cfg_bak meta_bak
+    cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+    meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+    cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
+    if ! _atomic_modify_json "$CONFIG_FILE" '
         .outbounds = ((.outbounds // []) | map(select(.tag != $out_tag))) |
         if .route and .route.rules then
             .route.rules = (.route.rules | map(select((.inbound // []) | index($in_tag) | not)))
         else . end
-    ' --arg out_tag "$relay_out_tag" --arg in_tag "$target_tag" || return 1
-
-    _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].relay)' --arg tag "$target_tag" || return 1
-
-    _manage_service restart
+    ' --arg out_tag "$relay_out_tag" --arg in_tag "$target_tag"; then
+        rm -f "$cfg_bak" "$meta_bak"; return 1
+    fi
+    if ! _atomic_modify_json "$METADATA_FILE" 'del(.[$tag].relay)' --arg tag "$target_tag"; then
+        mv -f "$cfg_bak" "$CONFIG_FILE"; rm -f "$meta_bak"; return 1
+    fi
+    if ! _manage_service restart; then
+        _error "解除中转后重启失败，正在回滚..."
+        mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
+        _manage_service restart >/dev/null 2>&1 || true
+        return 1
+    fi
+    rm -f "$cfg_bak" "$meta_bak"
     _success "节点 [${target_name}] 已成功解除中转，恢复为默认直连出站。"
 }
 
@@ -2147,7 +2237,7 @@ _toggle_relay_uot() {
             local tag name port r_name r_uot uot_label
             tag=$(printf '%s' "$entry" | jq -r '.key')
             name=$(printf '%s' "$entry" | jq -r '.value.name // "未命名"')
-            port="${tag#anytls-in-}"
+            port=$(_node_port_from_tag "$tag")
             r_name=$(printf '%s' "$entry" | jq -r '.value.relay.name // "SS"')
             r_uot=$(printf '%s' "$entry" | jq -r '.value.relay.udp_over_tcp // false')
             if [ "$r_uot" == "true" ]; then
@@ -2159,9 +2249,10 @@ _toggle_relay_uot() {
             relayed_names+=("$name")
             relayed_ports+=("$port")
             relayed_uots+=("$r_uot")
-            echo -e "  ${GREEN}[${idx}]${NC} ${name} (端口: ${port}) -> [${r_name}] ${uot_label}"
+            local proto badge; proto=$(_node_proto_from_tag_or_meta "$tag" "$(printf '%s' "$entry" | jq -r '.value.protocol // ""')"); badge=$(_node_proto_badge "$proto")
+            echo -e "  ${GREEN}[${idx}]${NC} ${name} ${CYAN}${badge}${NC} (端口: ${port}) -> [${r_name}] ${uot_label}"
         fi
-    done < <(jq -c 'to_entries[] | select(.key | startswith("anytls-in-"))' "$METADATA_FILE" 2>/dev/null)
+    done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
 
     if [ "$idx" -eq 0 ]; then
         _info "当前没有任何节点绑定了中转。"
@@ -2230,7 +2321,7 @@ _relay_menu() {
     while true; do
         echo ""
         echo -e "${CYAN}============================================${NC}"
-        echo -e "${CYAN}       AnyTLS 简易中转${NC}"
+        echo -e "${CYAN}       节点简易中转${NC}"
         echo -e "${CYAN}============================================${NC}"
         echo "  1) 绑定/更换中转"
         echo "  2) 查看中转状态"
@@ -2259,7 +2350,7 @@ _relay_menu() {
 
 _uninstall() {
     echo ""
-    _warn "⚠️ 即将完全卸载 sing-box (AnyTLS) ！"
+    _warn "⚠️ 即将完全卸载 sing-box (AnyTLS / SS2022) ！"
     echo "  将删除: sing-box 核心、所有配置、证书、服务文件"
     echo ""
     read -p "确认卸载? 输入 'yes' 继续: " confirm
@@ -2294,7 +2385,7 @@ _uninstall() {
     rm -f "$LOG_FILE"
     rm -f /usr/local/bin/sb 2>/dev/null || true
 
-    _success "sing-box (AnyTLS) 已完全卸载。"
+    _success "sing-box (AnyTLS / SS2022) 已完全卸载。"
 }
 
 # ============================================================
@@ -2378,24 +2469,17 @@ _auto_deploy_ss2022() {
     fi
 
     if [ -n "$ss_port" ]; then
-        if _check_port_conflict "$ss_port"; then
-            return 1
-        fi
+        _check_port_conflict "$ss_port" "false" "true" && return 1
     else
         while true; do
             ss_port=$(_get_random_port)
-            if ! _check_port_conflict "$ss_port" "true"; then
-                break
-            fi
+            _check_port_conflict "$ss_port" "true" "true" || break
         done
     fi
-
     if [ -z "$ss_password" ]; then
-        ss_password=$(openssl rand -base64 32 2>/dev/null)
-        if [ -z "$ss_password" ]; then
-            _error "生成 2022-blake3-aes-256-gcm 密钥失败"
-            return 1
-        fi
+        ss_password=$(_generate_ss_key) || return 1
+    else
+        _validate_ss_key "$ss_password" || return 1
     fi
 
     [ -z "$ss_name" ] && ss_name="SS2022-${ss_port}"
@@ -2428,7 +2512,7 @@ _first_install() {
 _show_menu() {
     clear 2>/dev/null || true
     echo -e "${CYAN}============================================${NC}"
-    echo -e "${CYAN}    sing-box AnyTLS 管理脚本 v${SCRIPT_VERSION}${NC}"
+    echo -e "${CYAN}    sing-box AnyTLS / SS2022 管理脚本 v${SCRIPT_VERSION}${NC}"
     echo -e "${CYAN}============================================${NC}"
     echo ""
 
@@ -2489,7 +2573,7 @@ _main_loop() {
                 if [ ! -x "$SINGBOX_BIN" ]; then
                     _first_install
                 fi
-                _add_anytls
+                _add_node
                 ;;
             2) _view_nodes ;;
             3) _delete_node ;;
