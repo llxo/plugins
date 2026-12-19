@@ -12,7 +12,7 @@ umask 077
 # 用法: 交互菜单 或 ./singbox-anytls.sh -auto [-v6] [port] [sni] [password] / -ss2022 [-v6] [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="2.4"
+export SCRIPT_VERSION="2.5"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -124,14 +124,14 @@ _fetch_public_ip_family() {
         ip=$(timeout 5 curl -fsS6 --max-time 2 https://icanhazip.com 2>/dev/null \
             || timeout 5 curl -fsS6 --max-time 2 https://api6.ipify.org 2>/dev/null)
         ip=$(printf '%s' "$ip" | tr -d '[:space:]')
-        if [[ "$ip" == *":"* ]] && [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
+        if _is_valid_ipv6 "$ip"; then
             echo "$ip"
         fi
     else
         ip=$(timeout 5 curl -fsS4 --max-time 2 https://icanhazip.com 2>/dev/null \
             || timeout 5 curl -fsS4 --max-time 2 https://ipinfo.io/ip 2>/dev/null)
         ip=$(printf '%s' "$ip" | tr -d '[:space:]')
-        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        if _is_valid_ipv4 "$ip"; then
             echo "$ip"
         fi
     fi
@@ -1260,7 +1260,7 @@ _prompt_node_ip() {
     NODE_INPUT_IP_VERSION=""
     local custom_ip=""
     if [ -n "$server_ip_v4" ] && [ -n "$server_ip_v6" ]; then
-      while true; do
+        while true; do
         read -r -p "请输入链接 IP 或域名 (回车 IPv4: ${server_ip_v4} | 输入 6/v6 用 IPv6: ${server_ip_v6}): " custom_ip
         custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
         custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
@@ -1282,9 +1282,9 @@ _prompt_node_ip() {
                 ;;
         esac
         break
-      done
+        done
     elif [ -n "$server_ip" ]; then
-      while true; do
+        while true; do
         read -r -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
         custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
@@ -1299,7 +1299,7 @@ _prompt_node_ip() {
             [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
         fi
         break
-      done
+        done
     else
         while [ -z "$NODE_INPUT_IP" ]; do
             read -r -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " custom_ip
@@ -2541,31 +2541,31 @@ _toggle_relay_uot() {
         return 0
     fi
 
-    _atomic_modify_json "$CONFIG_FILE" '
+    local cfg_bak meta_bak
+    cfg_bak=$(mktemp "${CONFIG_FILE}.bak.XXXXXX") || return 1
+    meta_bak=$(mktemp "${METADATA_FILE}.bak.XXXXXX") || { rm -f "$cfg_bak"; return 1; }
+    cp -p "$CONFIG_FILE" "$cfg_bak" && cp -p "$METADATA_FILE" "$meta_bak" || { rm -f "$cfg_bak" "$meta_bak"; return 1; }
+
+    if ! _atomic_modify_json "$CONFIG_FILE" '
         .outbounds |= map(
             if .tag == $out_tag then
                 if $uot == "true" then . + {"udp_over_tcp": true} else del(.udp_over_tcp) end
             else . end
         )
-    ' --arg out_tag "$relay_out_tag" --arg uot "$next_uot" || return 1
-
-    _atomic_modify_json "$METADATA_FILE" '.[$tag].relay.udp_over_tcp = ($uot == "true")' \
-        --arg tag "$target_tag" --arg uot "$next_uot" || return 1
+    ' --arg out_tag "$relay_out_tag" --arg uot "$next_uot" || \
+       ! _atomic_modify_json "$METADATA_FILE" '.[$tag].relay.udp_over_tcp = ($uot == "true")' \
+        --arg tag "$target_tag" --arg uot "$next_uot"; then
+        mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
+        return 1
+    fi
 
     if ! _manage_service restart; then
         _error "切换 UoT 后服务启动失败，正在回滚..."
-        _atomic_modify_json "$CONFIG_FILE" '
-            .outbounds |= map(
-                if .tag == $out_tag then
-                    if $uot == "true" then . + {"udp_over_tcp": true} else del(.udp_over_tcp) end
-                else . end
-            )
-        ' --arg out_tag "$relay_out_tag" --arg uot "$current_uot"
-        _atomic_modify_json "$METADATA_FILE" '.[$tag].relay.udp_over_tcp = ($uot == "true")' \
-            --arg tag "$target_tag" --arg uot "$current_uot"
+        mv -f "$cfg_bak" "$CONFIG_FILE"; mv -f "$meta_bak" "$METADATA_FILE"
         _manage_service restart >/dev/null 2>&1 || true
         return 1
     fi
+    rm -f "$cfg_bak" "$meta_bak"
 
     _success "节点 [${target_name}] 中转 UoT 已${action_desc}。"
 }
@@ -2650,6 +2650,13 @@ _auto_deploy() {
     local auto_sni="${2:-$DEFAULT_SNI}"
     local auto_password="${3:-}"
 
+    _validate_sni "$auto_sni" || return 1
+    [ -n "$auto_password" ] && { _validate_anytls_password "$auto_password" || return 1; }
+    if [ -n "$auto_port" ] && { [[ ! "$auto_port" =~ ^[1-9][0-9]*$ ]] || [ "$auto_port" -gt 65535 ]; }; then
+        _error "端口 ${auto_port} 无效，应为 1-65535。"
+        return 1
+    fi
+
     _check_root
     _detect_init_system
     _setup_sb_alias
@@ -2708,6 +2715,12 @@ _auto_deploy_ss2022() {
     local ss_port="${1:-}"
     local ss_password="${2:-}"
     local ss_name="${3:-}"
+
+    [ -n "$ss_password" ] && { _validate_ss_key "$ss_password" || return 1; }
+    if [ -n "$ss_port" ] && { [[ ! "$ss_port" =~ ^[1-9][0-9]*$ ]] || [ "$ss_port" -gt 65535 ]; }; then
+        _error "端口 ${ss_port} 无效，应为 1-65535。"
+        return 1
+    fi
 
     _check_root
     _detect_init_system
