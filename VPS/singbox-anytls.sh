@@ -12,7 +12,7 @@ umask 077
 # 用法: 交互菜单 或 ./singbox-anytls.sh -auto [-v6] [port] [sni] [password] / -ss2022 [-v6] [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="2.1"
+export SCRIPT_VERSION="2.2"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -2684,7 +2684,7 @@ _first_install() {
 _show_menu() {
     clear 2>/dev/null || true
     echo -e "${CYAN}============================================${NC}"
-    echo -e "${CYAN}    sing-box AnyTLS / SS2022 管理脚本 v${SCRIPT_VERSION}${NC}"
+    echo -e "${CYAN}    sing-box AnyTLS 管理脚本 v${SCRIPT_VERSION}${NC}"
     echo -e "${CYAN}============================================${NC}"
     echo ""
 
@@ -2731,7 +2731,7 @@ _show_menu() {
     echo -e "    ${GREEN}[7]${NC} 简易中转"
     echo -e "    ${RED}[8]${NC} 完全卸载"
     echo -e "    ${GREEN}[9]${NC} 更新脚本"
-    echo -e "    ${GREEN}[0]${NC} 退出"
+    echo -e "    ${GREEN}[0]${NC} 退出脚本"
     echo ""
 }
 
