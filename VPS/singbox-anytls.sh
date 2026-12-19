@@ -12,7 +12,7 @@ umask 077
 # 用法: 交互菜单 或 ./singbox-anytls.sh -auto [-v6] [port] [sni] [password] / -ss2022 [-v6] [port] [password] [name]
 # ============================================================
 
-export SCRIPT_VERSION="2.3"
+export SCRIPT_VERSION="2.4"
 export DEFAULT_SNI="www.amd.com"
 
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
@@ -334,16 +334,57 @@ _validate_ss_key() {
     fi
 }
 
-# 校验 SNI：合法域名，禁止空格、中文、协议头(https://)、路径(/)、端口(:)、纯IP
-_validate_sni() {
-    local sni="$1"
-    local LC_ALL=C
-    if [ "${#sni}" -gt 253 ] \
-        || [[ ! "$sni" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
-        || [[ ! "$sni" =~ [A-Za-z] ]]; then
-        _error "SNI 无效：请输入合法域名（如 www.amd.com，不要带 https://、路径、端口或空格）。"
-        return 1
+_is_valid_domain() {
+    local d="$1" LC_ALL=C
+    [ "${#d}" -le 253 ] \
+        && [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+        && [[ "$d" =~ [A-Za-z] ]]
+}
+
+_is_valid_ipv4() {
+    local ip="$1" IFS='.' o
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    local -a octets
+    read -ra octets <<< "$ip"
+    for o in "${octets[@]}"; do
+        [[ "$o" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$o" -le 255 ] || return 1
+    done
+}
+
+_is_valid_ipv6() {
+    local ip="$1"
+    [[ "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ && "$ip" != *:::* ]] || return 1
+    local tmp="${ip#*::}"
+    [[ "$tmp" == "$ip" || "$tmp" != *::* ]] || return 1
+    [[ "$ip" == :[^:]* || "$ip" == *[^:]: ]] && return 1
+    local -a groups
+    local IFS=':' g count=0
+    read -ra groups <<< "$ip"
+    for g in "${groups[@]}"; do
+        [ -z "$g" ] && continue
+        [ "${#g}" -le 4 ] || return 1
+        count=$((count + 1))
+    done
+    if [[ "$ip" == *::* ]]; then
+        [ "$count" -ge 1 ] && [ "$count" -lt 8 ]
+    else
+        [ "$count" -eq 8 ]
     fi
+}
+
+_validate_link_host() {
+    local h="$1"
+    if _is_valid_ipv4 "$h" || _is_valid_ipv6 "$h" || _is_valid_domain "$h"; then
+        return 0
+    fi
+    _error "地址无效：请输入合法 IPv4、IPv6 或域名（不要带 http://、路径、端口或空格）。"
+    return 1
+}
+
+_validate_sni() {
+    _is_valid_domain "$1" && return 0
+    _error "SNI 无效：请输入合法域名（如 www.amd.com，不要带 https://、路径、端口或空格）。"
+    return 1
 }
 
 # 校验 AnyTLS 密码：6-128 位可见 ASCII（允许 UUID 和常见符号，禁止空格、中文、控制字符）
@@ -1035,6 +1076,9 @@ _create_anytls_node() {
     local name="$5"
     local ip_version="${6:-}"
 
+    node_ip="${node_ip#[}"
+    node_ip="${node_ip%]}"
+    _validate_link_host "$node_ip" || return 1
     _validate_sni "$server_name" || return 1
     _validate_anytls_password "$password" || return 1
 
@@ -1129,6 +1173,9 @@ _create_ss2022_node() {
     local node_ip="$1" port="$2" password="$3" name="$4" ip_version="${5:-}"
     local tag="ss-in-${port}"
     local method="2022-blake3-aes-256-gcm"
+    node_ip="${node_ip#[}"
+    node_ip="${node_ip%]}"
+    _validate_link_host "$node_ip" || return 1
     _validate_ss_key "$password" || return 1
 
     # IPv6 处理
@@ -1213,7 +1260,8 @@ _prompt_node_ip() {
     NODE_INPUT_IP_VERSION=""
     local custom_ip=""
     if [ -n "$server_ip_v4" ] && [ -n "$server_ip_v6" ]; then
-        read -p "请输入链接 IP 或域名 (回车 IPv4: ${server_ip_v4} | 输入 6/v6 用 IPv6: ${server_ip_v6}): " custom_ip
+      while true; do
+        read -r -p "请输入链接 IP 或域名 (回车 IPv4: ${server_ip_v4} | 输入 6/v6 用 IPv6: ${server_ip_v6}): " custom_ip
         custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
         custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
         case "${custom_ip,,}" in
@@ -1228,12 +1276,16 @@ _prompt_node_ip() {
             *)
                 custom_ip="${custom_ip#[}"
                 custom_ip="${custom_ip%]}"
+                _validate_link_host "$custom_ip" || continue
                 NODE_INPUT_IP="$custom_ip"
                 [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
                 ;;
         esac
+        break
+      done
     elif [ -n "$server_ip" ]; then
-        read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
+      while true; do
+        read -r -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
         custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
         custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
         if [ -z "$custom_ip" ]; then
@@ -1242,16 +1294,20 @@ _prompt_node_ip() {
         else
             custom_ip="${custom_ip#[}"
             custom_ip="${custom_ip%]}"
+            _validate_link_host "$custom_ip" || continue
             NODE_INPUT_IP="$custom_ip"
             [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
         fi
+        break
+      done
     else
         while [ -z "$NODE_INPUT_IP" ]; do
-            read -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " custom_ip
+            read -r -p "无法自动获取公网 IP，请手动输入服务器IP或域名: " custom_ip
             custom_ip="${custom_ip#"${custom_ip%%[![:space:]]*}"}"
             custom_ip="${custom_ip%"${custom_ip##*[![:space:]]}"}"
             custom_ip="${custom_ip#[}"
             custom_ip="${custom_ip%]}"
+            _validate_link_host "$custom_ip" || continue
             NODE_INPUT_IP="$custom_ip"
         done
         [[ "$NODE_INPUT_IP" == *":"* ]] && NODE_INPUT_IP_VERSION="6"
@@ -1262,7 +1318,7 @@ _prompt_node_port() {
     local check_udp="${1:-false}"
     NODE_INPUT_PORT=""
     while true; do
-        read -p "请输入监听端口 (回车随机生成): " NODE_INPUT_PORT
+        read -r -p "请输入监听端口 (回车随机生成): " NODE_INPUT_PORT
         if [ -z "$NODE_INPUT_PORT" ]; then
             NODE_INPUT_PORT=$(_get_random_port)
             _info "已生成随机端口: ${NODE_INPUT_PORT}"
@@ -1291,7 +1347,7 @@ _add_anytls() {
         fi
         _validate_anytls_password "$input_pw" && { password="$input_pw"; break; }
     done
-    read -p "请输入节点名称 (默认: AnyTLS-${port}): " custom_name
+    read -r -p "请输入节点名称 (默认: AnyTLS-${port}): " custom_name
     _create_anytls_node "$node_ip" "$port" "$sni" "$password" "${custom_name:-AnyTLS-${port}}" "$NODE_INPUT_IP_VERSION"
 }
 
@@ -1301,14 +1357,14 @@ _add_ss2022() {
     _prompt_node_port "true"
     local node_ip="$NODE_INPUT_IP" port="$NODE_INPUT_PORT" password=""
     while true; do
-        read -p "请输入 32 字节 Base64 密钥 (回车随机生成): " input_pw
+        read -r -p "请输入 32 字节 Base64 密钥 (回车随机生成): " input_pw
         if [ -z "$input_pw" ]; then
             password=$(_generate_ss_key) || return 1
             break
         fi
         _validate_ss_key "$input_pw" && { password="$input_pw"; break; }
     done
-    read -p "请输入节点名称 (默认: SS2022-${port}): " custom_name
+    read -r -p "请输入节点名称 (默认: SS2022-${port}): " custom_name
     _create_ss2022_node "$node_ip" "$port" "$password" "${custom_name:-SS2022-${port}}" "$NODE_INPUT_IP_VERSION"
 }
 
@@ -1317,7 +1373,7 @@ _add_node() {
     echo "  1) AnyTLS (TLS 自签证书)"
     echo "  2) SS2022 (2022-blake3-aes-256-gcm)"
     echo "  0) 返回"
-    read -p "请选择协议 [0-2]: " proto_choice
+    read -r -p "请选择协议 [0-2]: " proto_choice
     case "$proto_choice" in
         1) _add_anytls ;;
         2) _add_ss2022 ;;
@@ -1463,7 +1519,7 @@ _delete_node() {
     fi
 
     echo "  [0] 返回"
-    read -p "请选择要删除的节点 [0-${idx}]: " choice
+    read -r -p "请选择要删除的节点 [0-${idx}]: " choice
 
     if [ "$choice" == "0" ] || [ -z "$choice" ]; then
         return
@@ -1478,7 +1534,7 @@ _delete_node() {
     local target_name="${names[$((choice-1))]}"
     local target_port="${target_tag#*-in-}"
 
-    read -p "确认删除节点 [${target_name}] (端口: ${target_port})? (y/N): " confirm
+    read -r -p "确认删除节点 [${target_name}] (端口: ${target_port})? (y/N): " confirm
     if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
         _info "已取消。"
         return
@@ -1543,7 +1599,7 @@ _modify_node() {
     done < <(jq -c 'to_entries[] | select((.key | startswith("anytls-in-")) or (.key | startswith("ss-in-")))' "$METADATA_FILE" 2>/dev/null)
     [ "$idx" -eq 0 ] && { _warn "暂无可修改的节点。"; return; }
     echo "  [0] 返回"
-    read -p "请选择要修改的节点 [0-${idx}]: " choice
+    read -r -p "请选择要修改的节点 [0-${idx}]: " choice
     [ "$choice" == "0" ] || [ -z "$choice" ] && return
     if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "$idx" ]; then
         _error "无效选择"; return 1
@@ -1561,14 +1617,14 @@ _modify_node() {
         echo "  2) 修改密钥"
         echo "  3) 修改节点名称"
         echo "  0) 返回"
-        read -p "请选择 [0-3]: " mc
+        read -r -p "请选择 [0-3]: " mc
         case "$mc" in 1) mod_action="port";; 2) mod_action="secret";; 3) mod_action="name";; 0) return;; *) _error "无效选择"; return 1;; esac
     else
         echo "  2) 修改密码"
         echo "  3) 修改 SNI"
         echo "  4) 修改节点名称"
         echo "  0) 返回"
-        read -p "请选择 [0-4]: " mc
+        read -r -p "请选择 [0-4]: " mc
         case "$mc" in 1) mod_action="port";; 2) mod_action="secret";; 3) mod_action="sni";; 4) mod_action="name";; 0) return;; *) _error "无效选择"; return 1;; esac
     fi
 
@@ -1578,7 +1634,7 @@ _modify_node() {
             local check_udp="false" new_port
             [ "$target_proto" == "shadowsocks" ] && check_udp="true"
             while true; do
-                read -p "请输入新端口 (当前: ${old_port}): " new_port
+                read -r -p "请输入新端口 (当前: ${old_port}): " new_port
                 [ -z "$new_port" ] && { _warn "已取消"; return; }
                 [ "$new_port" == "$old_port" ] && { _warn "端口未变化"; return; }
                 _check_port_conflict "$new_port" "false" "$check_udp" || break
@@ -1639,7 +1695,7 @@ _modify_node() {
             local new_pw=""
             if [ "$target_proto" == "shadowsocks" ]; then
                 while true; do
-                    read -p "请输入新 32 字节 Base64 密钥 (回车随机生成): " new_pw
+                    read -r -p "请输入新 32 字节 Base64 密钥 (回车随机生成): " new_pw
                     if [ -z "$new_pw" ]; then new_pw=$(_generate_ss_key) || return 1; break; fi
                     _validate_ss_key "$new_pw" && break
                 done
@@ -1698,7 +1754,7 @@ _modify_node() {
             _success "SNI 已修改: ${old_sn} → ${new_sn}"
             ;;
         name)
-            read -p "请输入新节点名称 (当前: ${target_name}): " new_name
+            read -r -p "请输入新节点名称 (当前: ${target_name}): " new_name
             [ -z "$new_name" ] && { _warn "已取消"; return; }
             _atomic_modify_json "$METADATA_FILE" '.[$tag].name = $name' --arg tag "$target_tag" --arg name "$new_name" || return 1
             _success "节点名称已修改: ${target_name} → ${new_name}"
@@ -1862,7 +1918,7 @@ _service_menu() {
     echo "  5) 查看日志 (最后 30 行)"
     echo "  6) 修复配置与服务 (fix)"
     echo "  0) 返回"
-    read -p "请选择 [0-6]: " choice
+    read -r -p "请选择 [0-6]: " choice
 
     case "$choice" in
         1) _manage_service start ;;
@@ -1905,7 +1961,7 @@ _update_core() {
         _info "最新版本: v${latest_version}"
     fi
 
-    read -p "确认更新? (y/N): " confirm
+    read -r -p "确认更新? (y/N): " confirm
     if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
         _info "已取消。"
         return
@@ -2164,7 +2220,7 @@ _bind_node_relay() {
     fi
 
     echo "  [0] 返回"
-    read -p "请选择节点编号 [0-${idx}]: " choice
+    read -r -p "请选择节点编号 [0-${idx}]: " choice
     if [ "$choice" == "0" ] || [ -z "$choice" ]; then
         return 0
     fi
@@ -2180,7 +2236,7 @@ _bind_node_relay() {
 
     echo ""
     echo -e "已选择节点: ${GREEN}${selected_name}${NC} (端口: ${selected_port})"
-    read -p "请粘贴目标 Shadowsocks 分享链接 (ss://...): " input_ss_link
+    read -r -p "请粘贴目标 Shadowsocks 分享链接 (ss://...): " input_ss_link
 
     if ! _parse_ss_link "$input_ss_link"; then
         return 1
@@ -2188,7 +2244,7 @@ _bind_node_relay() {
 
     echo ""
     local enable_uot="false"
-    read -p "是否启用 UDP over TCP (UoT)？(仅对端支持时开启) [y/N]: " enable_uot_input
+    read -r -p "是否启用 UDP over TCP (UoT)？(仅对端支持时开启) [y/N]: " enable_uot_input
     if [[ "$enable_uot_input" == "y" || "$enable_uot_input" == "Y" ]]; then
         enable_uot="true"
     fi
@@ -2207,7 +2263,7 @@ _bind_node_relay() {
     fi
     echo "==========================================="
     echo ""
-    read -p "确认将 [${selected_name}] 1对1 绑定到该中转目标? (Y/n): " confirm_bind
+    read -r -p "确认将 [${selected_name}] 1对1 绑定到该中转目标? (Y/n): " confirm_bind
     if [[ "$confirm_bind" == "n" || "$confirm_bind" == "N" ]]; then
         _info "已取消。"
         return 0
@@ -2366,7 +2422,7 @@ _unbind_node_relay() {
     fi
 
     echo "  [0] 返回"
-    read -p "请选择要解除中转的节点 [0-${idx}]: " choice
+    read -r -p "请选择要解除中转的节点 [0-${idx}]: " choice
     if [ "$choice" == "0" ] || [ -z "$choice" ]; then
         return 0
     fi
@@ -2380,7 +2436,7 @@ _unbind_node_relay() {
     local target_port="${relayed_ports[$((choice-1))]}"
     local relay_out_tag="relay-out-${target_port}"
 
-    read -p "确认解除 [${target_name}] 的中转并恢复直连出站? (y/N): " confirm_unbind
+    read -r -p "确认解除 [${target_name}] 的中转并恢复直连出站? (y/N): " confirm_unbind
     if [[ "$confirm_unbind" != "y" && "$confirm_unbind" != "Y" ]]; then
         _info "已取消。"
         return 0
@@ -2457,7 +2513,7 @@ _toggle_relay_uot() {
     fi
 
     echo "  [0] 返回"
-    read -p "请选择要切换 UoT 的节点 [0-${idx}]: " choice
+    read -r -p "请选择要切换 UoT 的节点 [0-${idx}]: " choice
     if [ "$choice" == "0" ] || [ -z "$choice" ]; then
         return 0
     fi
@@ -2479,7 +2535,7 @@ _toggle_relay_uot() {
         action_desc="关闭"
     fi
 
-    read -p "确认${action_desc} [${target_name}] 中转的 UoT (UDP over TCP)? (Y/n): " confirm_toggle
+    read -r -p "确认${action_desc} [${target_name}] 中转的 UoT (UDP over TCP)? (Y/n): " confirm_toggle
     if [[ "$confirm_toggle" == "n" || "$confirm_toggle" == "N" ]]; then
         _info "已取消。"
         return 0
@@ -2526,7 +2582,7 @@ _relay_menu() {
         echo "  4) 开启/关闭中转 UoT"
         echo "  0) 返回主菜单"
         echo ""
-        read -p "请选择 [0-4]: " r_choice
+        read -r -p "请选择 [0-4]: " r_choice
         echo ""
         case "$r_choice" in
             1) _bind_node_relay ;;
@@ -2550,7 +2606,7 @@ _uninstall() {
     _warn "⚠️ 即将完全卸载 sing-box (AnyTLS / SS2022) ！"
     echo "  将删除: sing-box 核心、所有配置、证书、服务文件"
     echo ""
-    read -p "确认卸载? 输入 'yes' 继续: " confirm
+    read -r -p "确认卸载? 输入 'yes' 继续: " confirm
 
     if [ "$confirm" != "yes" ]; then
         _info "已取消。"
@@ -2779,7 +2835,7 @@ _show_menu() {
 _main_loop() {
     while true; do
         _show_menu
-        read -p "请选择 [0-9]: " choice
+        read -r -p "请选择 [0-9]: " choice
         echo ""
         case "$choice" in
             1)
@@ -2920,7 +2976,7 @@ case "${1:-}" in
         if [ ! -f "$SINGBOX_BIN" ]; then
             echo ""
             _warn "sing-box 核心尚未安装。"
-            read -p "是否现在安装? (Y/n): " install_confirm
+            read -r -p "是否现在安装? (Y/n): " install_confirm
             if [[ "$install_confirm" != "n" && "$install_confirm" != "N" ]]; then
                 _first_install
             fi
@@ -2935,7 +2991,7 @@ case "${1:-}" in
                 else
                     _error "错误信息: ${test_out}"
                 fi
-                read -p "是否尝试重新下载安装核心? (y/N): " reinstall_confirm
+                read -r -p "是否尝试重新下载安装核心? (y/N): " reinstall_confirm
                 if [[ "$reinstall_confirm" == "y" || "$reinstall_confirm" == "Y" ]]; then
                     _install_sing_box
                 fi
